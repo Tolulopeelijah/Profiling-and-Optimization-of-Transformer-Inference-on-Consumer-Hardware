@@ -18,6 +18,7 @@ Usage (standalone):
 
 import time
 import statistics
+import argparse
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,10 +27,12 @@ from typing import Optional
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
 
-from cli.window_terminal import (
-    model_path,        # str: path to model or HuggingFace model ID
-    input_,            # str: prompt text or path to prompt file
-)
+def _resolve_default_inputs() -> tuple[Optional[str], Optional[str]]:
+    try:
+        from cli.window_terminal import model_path, input_
+        return model_path, input_
+    except Exception:
+        return None, None
 
 
 # ─── Config ───────────────────────────────────────────────────────────────────
@@ -369,8 +372,14 @@ def run_kv_cache_strategy(
     Can also be run standalone via __main__.
     Returns a KVCacheComparison for the Pareto engine to consume.
     """
-    _model_path = model_path_override or model_path
-    _input      = input_override      or input_
+    default_model_path, default_input = _resolve_default_inputs()
+    _model_path = model_path_override or default_model_path
+    _input = input_override or default_input
+    if not _model_path or not _input:
+        raise ValueError(
+            "Missing model/input. Use function overrides or run with: "
+            "python optimization/kv_cache.py --m <model_path_or_hf_id> --i <input_text_or_file>"
+        )
 
     device = resolve_device()
     model, tokenizer = load_model_and_tokenizer(_model_path, device)
@@ -406,4 +415,8 @@ def run_kv_cache_strategy(
 
 
 if __name__ == "__main__":
-    run_kv_cache_strategy()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--m", "-model_path", dest="model_path")
+    parser.add_argument("--i", "-input", dest="input_")
+    args = parser.parse_args()
+    run_kv_cache_strategy(model_path_override=args.model_path, input_override=args.input_)

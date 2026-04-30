@@ -1,7 +1,6 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
 
 class ImageClassifier(nn.Module):
     def __init__(self, input_channels=1, img_size=28, num_classes=10):
@@ -43,10 +42,6 @@ class ImageClassifier(nn.Module):
         
         return x 
 
-model = ImageClassifier(input_channels=1, img_size=28, num_classes=3)
-
-optimizer = optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
-criterion = nn.CrossEntropyLoss()
-
-torch.save(model.state_dict(), 'model.pt')
-# torch.save(model, 'model_full.pt')
+if __name__ == "__main__":
+    model = ImageClassifier(input_channels=1, img_size=28, num_classes=3)
+    torch.save(model.state_dict(), "model.pt")

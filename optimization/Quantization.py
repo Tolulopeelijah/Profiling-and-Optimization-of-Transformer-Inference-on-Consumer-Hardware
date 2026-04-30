@@ -16,6 +16,7 @@ Usage (standalone):
 """
 
 import gc
+import argparse
 import time
 import statistics
 import warnings
@@ -34,7 +35,12 @@ from transformers import (
     BitsAndBytesConfig,
 )
 
-from cli.window_terminal import model_path, input_
+def _resolve_default_inputs() -> tuple[Optional[str], Optional[str]]:
+    try:
+        from cli.window_terminal import model_path, input_
+        return model_path, input_
+    except Exception:
+        return None, None
 
 
 # ─── Quantization Levels ──────────────────────────────────────────────────────
@@ -514,8 +520,14 @@ def run_quantization_strategy(
     Profiles all requested quantization levels and returns a QuantComparison
     with Pareto-ready metrics.
     """
-    _model_path = model_path_override or model_path
-    _input      = input_override      or input_
+    default_model_path, default_input = _resolve_default_inputs()
+    _model_path = model_path_override or default_model_path
+    _input = input_override or default_input
+    if not _model_path or not _input:
+        raise ValueError(
+            "Missing model/input. Use function overrides or run with: "
+            "python optimization/Quantization.py --m <model_path_or_hf_id> --i <input_text_or_file>"
+        )
 
     # Default: run all levels
     if levels is None:
@@ -554,4 +566,8 @@ def run_quantization_strategy(
 
 
 if __name__ == "__main__":
-    run_quantization_strategy()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--m", "-model_path", dest="model_path")
+    parser.add_argument("--i", "-input", dest="input_")
+    args = parser.parse_args()
+    run_quantization_strategy(model_path_override=args.model_path, input_override=args.input_)

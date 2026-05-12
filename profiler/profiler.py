@@ -83,6 +83,10 @@ def load_model(model_source, **kwargs):
 # Preprocessing
  
 def preprocess(text: str, tokenizer, max_length=512, return_tensors="pt") -> dict:
+    
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    
     tokens = tokenizer(
         text,
         max_length=max_length,

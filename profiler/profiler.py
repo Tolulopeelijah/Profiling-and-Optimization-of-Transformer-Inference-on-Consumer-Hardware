@@ -1,6 +1,8 @@
 """
 Usage:
-    python profiler.py --model <hub_id_or_path> --input "<text>"
+    python profiler.py --model "openai-community/gpt2" --input "write a poem on 'I miss you'"
+    python profiler.py --model "distillbert/distilbert-base-uncased" --input "write a poem on 'I miss you'"
+    python profiler.py --model "google/bert_uncased_L-2_H-128_A-2" --input "write a poem on 'I miss you'"
 """
 
 import json

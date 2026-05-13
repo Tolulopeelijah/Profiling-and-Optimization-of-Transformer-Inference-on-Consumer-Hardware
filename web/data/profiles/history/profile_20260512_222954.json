@@ -1,0 +1,531 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-05-12T22:29:54Z",
+    "device": "cpu",
+    "device_name": "CPU",
+    "model_path_arg": "openai-community/gpt2",
+    "input_path_arg": "write a poem on 'I miss you'",
+    "warmup_runs": 5,
+    "timed_runs": 20,
+    "profiler_version": "intelligence-1.0"
+  },
+  "executive_summary": {
+    "health_label": "Warning",
+    "overall_score": 44.2,
+    "primary_bottleneck": "Latency Instability",
+    "bottleneck_count": 1,
+    "narrative": "Inference has significant performance problems. The most critical bottleneck is: Latency Instability. Immediate optimization is recommended before production deployment.",
+    "device_note": "Running on CPU \u2014 consider GPU deployment for production workloads.",
+    "latency_summary": "Mean 87.1 ms | P95 108.7 ms | Stability: 23/100"
+  },
+  "health_scores": {
+    "overall": {
+      "score": 44.2,
+      "label": "Warning",
+      "detail": ""
+    },
+    "latency": {
+      "score": 22.9,
+      "label": "Critical",
+      "detail": "CV=15.4%"
+    },
+    "gpu": {
+      "score": 50.0,
+      "label": "Warning",
+      "detail": ""
+    },
+    "memory": {
+      "score": 100.0,
+      "label": "Excellent",
+      "detail": "Fragmentation=0%"
+    },
+    "throughput": {
+      "score": 11.5,
+      "label": "Critical",
+      "detail": "11.48 samples/sec"
+    }
+  },
+  "latency": {
+    "mean_ms": 87.0907,
+    "median_ms": 81.2871,
+    "std_ms": 13.4374,
+    "min_ms": 72.5373,
+    "max_ms": 120.1366,
+    "p50_ms": 79.8303,
+    "p90_ms": 105.0002,
+    "p95_ms": 108.661,
+    "p99_ms": 120.1366,
+    "cv_pct": 15.43,
+    "stability_score": 22.9,
+    "histogram": {
+      "buckets": [
+        7,
+        4,
+        3,
+        1,
+        2,
+        1,
+        1,
+        1
+      ],
+      "lo_ms": 72.5373,
+      "hi_ms": 120.1366
+    },
+    "raw_ms": [
+      102.1795,
+      105.0002,
+      94.1944,
+      90.1276,
+      82.7438,
+      86.8748,
+      96.8435,
+      79.8303,
+      77.4174,
+      73.7147,
+      72.5373,
+      88.6696,
+      78.6488,
+      73.4689,
+      77.0446,
+      78.049,
+      120.1366,
+      108.661,
+      77.1588,
+      78.5124
+    ]
+  },
+  "throughput": {
+    "samples_per_sec": 11.4823,
+    "ms_per_sample": 87.0907
+  },
+  "gpu_efficiency": {
+    "available": false,
+    "reason": "No CUDA device detected."
+  },
+  "memory_health": {
+    "peak_vram_bytes": 0,
+    "peak_vram_mb": 0.0,
+    "reserved_vram_bytes": 0,
+    "reserved_vram_mb": 0.0,
+    "fragmentation_pct": 0.0,
+    "allocation_churn": "Medium",
+    "total_cuda_alloc_mb": 0.0,
+    "total_cpu_alloc_mb": 15.7757,
+    "memory_score": 100.0
+  },
+  "bottlenecks": [
+    {
+      "title": "Latency Instability",
+      "explanation": "Inference latency varies by 15.4% (coefficient of variation). P99 latency is 1.5\u00d7 the median \u2014 users will experience inconsistent response times.",
+      "severity": "warning",
+      "impact": 30,
+      "suggestions": [
+        {
+          "action": "Enable CUDA Graphs",
+          "complexity": "medium",
+          "benefit": "Removes launch overhead jitter for static workloads."
+        },
+        {
+          "action": "Warm up model before serving",
+          "complexity": "low",
+          "benefit": "Eliminates cold-start latency spikes."
+        },
+        {
+          "action": "Pin memory for DataLoader",
+          "complexity": "low",
+          "benefit": "Reduces PCIe transfer variance."
+        }
+      ]
+    }
+  ],
+  "optimization_opportunities": [
+    {
+      "action": "Enable CUDA Graphs",
+      "benefit": "Removes launch overhead jitter for static workloads.",
+      "complexity": "medium",
+      "priority": "warning",
+      "source": "Latency Instability"
+    },
+    {
+      "action": "Warm up model before serving",
+      "benefit": "Eliminates cold-start latency spikes.",
+      "complexity": "low",
+      "priority": "warning",
+      "source": "Latency Instability"
+    },
+    {
+      "action": "Pin memory for DataLoader",
+      "benefit": "Reduces PCIe transfer variance.",
+      "complexity": "low",
+      "priority": "warning",
+      "source": "Latency Instability"
+    }
+  ],
+  "operator_analysis": {
+    "top_operators": [
+      {
+        "name": "model_inference",
+        "category": "miscellaneous",
+        "calls": 1,
+        "cpu_time_total_ms": 183.4729,
+        "self_cpu_time_total_ms": 102.7909,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": -15344722,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::addmm",
+        "category": "matmul_gemm",
+        "calls": 48,
+        "cpu_time_total_ms": 53.9497,
+        "self_cpu_time_total_ms": 52.471,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 2985984,
+        "cuda_memory_self_bytes": 0,
+        "flops": 1528823808
+      },
+      {
+        "name": "aten::scaled_dot_product_attention",
+        "category": "attention",
+        "calls": 12,
+        "cpu_time_total_ms": 3.6128,
+        "self_cpu_time_total_ms": 0.6815,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": -5184,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::embedding",
+        "category": "embedding",
+        "calls": 2,
+        "cpu_time_total_ms": 3.5921,
+        "self_cpu_time_total_ms": 0.6729,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::layer_norm",
+        "category": "normalization",
+        "calls": 25,
+        "cpu_time_total_ms": 3.3507,
+        "self_cpu_time_total_ms": 0.6983,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": -1800,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::_scaled_dot_product_flash_attention_for_cpu",
+        "category": "attention",
+        "calls": 12,
+        "cpu_time_total_ms": 2.9313,
+        "self_cpu_time_total_ms": 2.0238,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": -64800,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::index_select",
+        "category": "miscellaneous",
+        "calls": 2,
+        "cpu_time_total_ms": 2.8771,
+        "self_cpu_time_total_ms": 2.7777,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 55296,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::cat",
+        "category": "tensor_movement",
+        "calls": 24,
+        "cpu_time_total_ms": 2.8024,
+        "self_cpu_time_total_ms": 2.359,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 663552,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::mul",
+        "category": "miscellaneous",
+        "calls": 48,
+        "cpu_time_total_ms": 2.7708,
+        "self_cpu_time_total_ms": 1.6123,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 5308272,
+        "cuda_memory_self_bytes": 0,
+        "flops": 1327104
+      },
+      {
+        "name": "aten::to",
+        "category": "tensor_movement",
+        "calls": 86,
+        "cpu_time_total_ms": 2.6894,
+        "self_cpu_time_total_ms": 0.7154,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::native_layer_norm",
+        "category": "normalization",
+        "calls": 25,
+        "cpu_time_total_ms": 2.6524,
+        "self_cpu_time_total_ms": 2.2155,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::arange",
+        "category": "miscellaneous",
+        "calls": 2,
+        "cpu_time_total_ms": 2.1011,
+        "self_cpu_time_total_ms": 1.3449,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::_to_copy",
+        "category": "tensor_movement",
+        "calls": 49,
+        "cpu_time_total_ms": 1.974,
+        "self_cpu_time_total_ms": 1.4102,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::pow",
+        "category": "miscellaneous",
+        "calls": 12,
+        "cpu_time_total_ms": 1.7063,
+        "self_cpu_time_total_ms": 1.6326,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 1327104,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::add",
+        "category": "miscellaneous",
+        "calls": 49,
+        "cpu_time_total_ms": 1.6632,
+        "self_cpu_time_total_ms": 1.3264,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 3345360,
+        "cuda_memory_self_bytes": 0,
+        "flops": 836352
+      },
+      {
+        "name": "aten::view",
+        "category": "tensor_movement",
+        "calls": 201,
+        "cpu_time_total_ms": 1.4768,
+        "self_cpu_time_total_ms": 1.4768,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::copy_",
+        "category": "tensor_movement",
+        "calls": 97,
+        "cpu_time_total_ms": 1.1293,
+        "self_cpu_time_total_ms": 1.1293,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::transpose",
+        "category": "tensor_movement",
+        "calls": 120,
+        "cpu_time_total_ms": 1.1207,
+        "self_cpu_time_total_ms": 0.8712,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::narrow",
+        "category": "miscellaneous",
+        "calls": 60,
+        "cpu_time_total_ms": 1.0742,
+        "self_cpu_time_total_ms": 0.4437,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::split",
+        "category": "miscellaneous",
+        "calls": 12,
+        "cpu_time_total_ms": 0.9214,
+        "self_cpu_time_total_ms": 0.2906,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::tanh",
+        "category": "activation",
+        "calls": 12,
+        "cpu_time_total_ms": 0.8623,
+        "self_cpu_time_total_ms": 0.8623,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 1327104,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::slice",
+        "category": "miscellaneous",
+        "calls": 60,
+        "cpu_time_total_ms": 0.6305,
+        "self_cpu_time_total_ms": 0.4736,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::as_strided",
+        "category": "miscellaneous",
+        "calls": 234,
+        "cpu_time_total_ms": 0.5908,
+        "self_cpu_time_total_ms": 0.5908,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::empty",
+        "category": "memory_ops",
+        "calls": 138,
+        "cpu_time_total_ms": 0.5833,
+        "self_cpu_time_total_ms": 0.5833,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 762984,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      },
+      {
+        "name": "aten::expand",
+        "category": "miscellaneous",
+        "calls": 48,
+        "cpu_time_total_ms": 0.5637,
+        "self_cpu_time_total_ms": 0.3997,
+        "cuda_time_total_ms": 0.0,
+        "self_cuda_time_total_ms": 0.0,
+        "cpu_memory_self_bytes": 0,
+        "cuda_memory_self_bytes": 0,
+        "flops": 0
+      }
+    ],
+    "category_breakdown": {
+      "miscellaneous": {
+        "total_ms": 198.372,
+        "percentage": 70.57
+      },
+      "matmul_gemm": {
+        "total_ms": 53.9497,
+        "percentage": 19.19
+      },
+      "tensor_movement": {
+        "total_ms": 11.1926,
+        "percentage": 3.98
+      },
+      "attention": {
+        "total_ms": 6.5441,
+        "percentage": 2.33
+      },
+      "normalization": {
+        "total_ms": 6.0031,
+        "percentage": 2.14
+      },
+      "embedding": {
+        "total_ms": 3.5921,
+        "percentage": 1.28
+      },
+      "activation": {
+        "total_ms": 0.8623,
+        "percentage": 0.31
+      },
+      "memory_ops": {
+        "total_ms": 0.5833,
+        "percentage": 0.21
+      }
+    },
+    "dominant_category": "miscellaneous"
+  },
+  "transformer_analysis": {
+    "detected": false
+  },
+  "advanced_diagnostics": {
+    "raw_latencies_ms": [
+      102.1795,
+      105.0002,
+      94.1944,
+      90.1276,
+      82.7438,
+      86.8748,
+      96.8435,
+      79.8303,
+      77.4174,
+      73.7147,
+      72.5373,
+      88.6696,
+      78.6488,
+      73.4689,
+      77.0446,
+      78.049,
+      120.1366,
+      108.661,
+      77.1588,
+      78.5124
+    ],
+    "operator_table_text": "-----------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  \n                                                 Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg       CPU Mem  Self CPU Mem    # of Calls  Total KFLOPs  \n-----------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  \n                                      model_inference        56.03%     102.791ms       100.00%     183.473ms     183.473ms     675.00 KB     -14.63 MB             1            --  \n                                          aten::addmm        28.60%      52.471ms        29.40%      53.950ms       1.124ms       2.85 MB       2.85 MB            48   1528823.808  \n                   aten::scaled_dot_product_attention         0.37%     681.500us         1.97%       3.613ms     301.067us     324.00 KB      -5.06 KB            12            --  \n                                      aten::embedding         0.37%     672.900us         1.96%       3.592ms       1.796ms      54.00 KB           0 B             2            --  \n                                     aten::layer_norm         0.38%     698.300us         1.83%       3.351ms     134.028us     675.00 KB      -1.76 KB            25            --  \n    aten::_scaled_dot_product_flash_attention_for_cpu         1.10%       2.024ms         1.60%       2.931ms     244.275us     329.06 KB     -63.28 KB            12            --  \n                                   aten::index_select         1.51%       2.778ms         1.57%       2.877ms       1.439ms      54.00 KB      54.00 KB             2            --  \n                                            aten::cat         1.29%       2.359ms         1.53%       2.802ms     116.767us     648.00 KB     648.00 KB            24            --  \n                                            aten::mul         0.88%       1.612ms         1.51%       2.771ms      57.725us       5.06 MB       5.06 MB            48      1327.104  \n                                             aten::to         0.39%     715.400us         1.47%       2.689ms      31.272us         201 B           0 B            86            --  \n                              aten::native_layer_norm         1.21%       2.215ms         1.45%       2.652ms     106.096us     676.76 KB           0 B            25            --  \n                                         aten::arange         0.73%       1.345ms         1.15%       2.101ms       1.051ms         144 B           0 B             2            --  \n                                       aten::_to_copy         0.77%       1.410ms         1.08%       1.974ms      40.286us         201 B           0 B            49            --  \n                                            aten::pow         0.89%       1.633ms         0.93%       1.706ms     142.192us       1.27 MB       1.27 MB            12            --  \n                                            aten::add         0.72%       1.326ms         0.91%       1.663ms      33.943us       3.19 MB       3.19 MB            49       836.352  \n                                           aten::view         0.80%       1.477ms         0.80%       1.477ms       7.347us           0 B           0 B           201            --  \n                                          aten::copy_         0.62%       1.129ms         0.62%       1.129ms      11.642us           0 B           0 B            97            --  \n                                      aten::transpose         0.47%     871.200us         0.61%       1.121ms       9.339us           0 B           0 B           120            --  \n                                         aten::narrow         0.24%     443.700us         0.59%       1.074ms      17.903us           0 B           0 B            60            --  \n                                          aten::split         0.16%     290.600us         0.50%     921.400us      76.783us           0 B           0 B            12            --  \n                                           aten::tanh         0.47%     862.300us         0.47%     862.300us      71.858us       1.27 MB       1.27 MB            12            --  \n                                          aten::slice         0.26%     473.600us         0.34%     630.500us      10.508us           0 B           0 B            60            --  \n                                     aten::as_strided         0.32%     590.800us         0.32%     590.800us       2.525us           0 B           0 B           234            --  \n                                          aten::empty         0.32%     583.300us         0.32%     583.300us       4.227us     745.10 KB     745.10 KB           138            --  \n                                         aten::expand         0.22%     399.700us         0.31%     563.700us      11.744us           0 B           0 B            48            --  \n-----------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  \nSelf CPU time total: 183.473ms\n"
+  }
+}

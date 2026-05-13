@@ -1,8 +1,15 @@
 """
+CUDA/CPU Model Profiler — Intelligence Edition
+-----------------------------------------------
+Transforms raw profiler telemetry into:
+  • bottleneck diagnosis
+  • optimization recommendations
+  • efficiency scoring
+  • human-readable performance narratives
+  • structured JSON for browser dashboards
+
 Usage:
-    python profiler.py --model "openai-community/gpt2" --input "write a poem on 'I miss you'"
-    python profiler.py --model "distillbert/distilbert-base-uncased" --input "write a poem on 'I miss you'"
-    python profiler.py --model "google/bert_uncased_L-2_H-128_A-2" --input "write a poem on 'I miss you'"
+    python profiler.py --model <hub_id_or_path> --input "<text>"
 """
 
 import json
@@ -18,14 +25,14 @@ from pathlib import Path
 import torch
 from torch.profiler import ProfilerActivity, profile, record_function
 
- 
+# ---------------------------------------------------------------------------
 # Config
- 
+# ---------------------------------------------------------------------------
 WARMUP_RUNS   = 5
 TIMED_RUNS    = 20
 TOP_OPERATORS = 25
 
-PROJECT_ROOT        = Path(__file__).resolve().parents[2]
+PROJECT_ROOT        = Path(__file__).resolve().parents[1]
 PROFILE_OUTPUT_DIR  = PROJECT_ROOT / "web" / "data" / "profiles"
 LATEST_PROFILE_JSON = PROFILE_OUTPUT_DIR / "latest_profile.json"
 HISTORY_DIR         = PROFILE_OUTPUT_DIR / "history"
@@ -34,19 +41,10 @@ DEVICE              = "cuda" if torch.cuda.is_available() else "cpu"
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-# Operator parsing
- 
-_ATTENTION_KEYWORDS    = ("attention", "softmax", "scaled_dot", "attn")
-_MATMUL_KEYWORDS       = ("mm", "matmul", "gemm", "linear", "addmm", "bmm")
-_NORM_KEYWORDS         = ("layer_norm", "group_norm", "batch_norm", "norm")
-_ACTIVATION_KEYWORDS   = ("gelu", "relu", "silu", "sigmoid", "tanh", "activation")
-_EMBEDDING_KEYWORDS    = ("embedding",)
-_MOVEMENT_KEYWORDS     = ("copy", "contiguous", "permute", "transpose",
-                          "reshape", "view", "cat", "stack", "to")
-_MEMORY_KEYWORDS       = ("alloc", "free", "malloc", "reserve", "empty")
- 
+
+# ---------------------------------------------------------------------------
 # Model loading
- 
+# ---------------------------------------------------------------------------
 def load_model(model_source, **kwargs):
     """
     Load a model + tokenizer from a Hub ID, local path, weight dict, or
@@ -79,14 +77,14 @@ def load_model(model_source, **kwargs):
     return model, tokenizer
 
 
- 
+# ---------------------------------------------------------------------------
 # Preprocessing
- 
+# ---------------------------------------------------------------------------
 def preprocess(text: str, tokenizer, max_length=512, return_tensors="pt") -> dict:
-    
+    # GPT-2 and other causal LMs have no pad token by default — use eos instead
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    
+
     tokens = tokenizer(
         text,
         max_length=max_length,
@@ -97,9 +95,9 @@ def preprocess(text: str, tokenizer, max_length=512, return_tensors="pt") -> dic
     return {k: v.to(DEVICE) for k, v in tokens.items()}
 
 
- 
+# ---------------------------------------------------------------------------
 # Timed inference
- 
+# ---------------------------------------------------------------------------
 def timed_inference(model: torch.nn.Module, inputs: dict) -> float:
     """Run one forward pass and return wall-clock time in milliseconds."""
     if DEVICE == "cuda":
@@ -112,9 +110,9 @@ def timed_inference(model: torch.nn.Module, inputs: dict) -> float:
     return (time.perf_counter() - start) * 1000.0
 
 
- 
+# ---------------------------------------------------------------------------
 # Profiler trace
- 
+# ---------------------------------------------------------------------------
 def run_profiler(model: torch.nn.Module, inputs: dict):
     activities = [ProfilerActivity.CPU]
     if DEVICE == "cuda":
@@ -136,6 +134,19 @@ def run_profiler(model: torch.nn.Module, inputs: dict):
             with torch.no_grad():
                 _ = model(**inputs)
     return prof
+
+
+# ---------------------------------------------------------------------------
+# Operator parsing
+# ---------------------------------------------------------------------------
+_ATTENTION_KEYWORDS    = ("attention", "softmax", "scaled_dot", "attn")
+_MATMUL_KEYWORDS       = ("mm", "matmul", "gemm", "linear", "addmm", "bmm")
+_NORM_KEYWORDS         = ("layer_norm", "group_norm", "batch_norm", "norm")
+_ACTIVATION_KEYWORDS   = ("gelu", "relu", "silu", "sigmoid", "tanh", "activation")
+_EMBEDDING_KEYWORDS    = ("embedding",)
+_MOVEMENT_KEYWORDS     = ("copy", "contiguous", "permute", "transpose",
+                          "reshape", "view", "cat", "stack", "to")
+_MEMORY_KEYWORDS       = ("alloc", "free", "malloc", "reserve", "empty")
 
 
 def _categorise_operator(name: str) -> str:
@@ -171,7 +182,9 @@ def parse_operators(prof) -> list[dict]:
     return ops[:TOP_OPERATORS]
 
 
+# ---------------------------------------------------------------------------
 # Category rollup
+# ---------------------------------------------------------------------------
 def _category_breakdown(operators: list[dict]) -> dict:
     totals: dict[str, float] = {}
     sort_key = "cuda_time_total_ms" if DEVICE == "cuda" else "cpu_time_total_ms"
@@ -189,9 +202,9 @@ def _category_breakdown(operators: list[dict]) -> dict:
     return breakdown
 
 
- 
+# ---------------------------------------------------------------------------
 # Latency statistics
- 
+# ---------------------------------------------------------------------------
 def _latency_stats(latencies: list[float]) -> dict:
     s = sorted(latencies)
     n = len(s)
@@ -234,9 +247,9 @@ def _latency_stats(latencies: list[float]) -> dict:
     }
 
 
- 
+# ---------------------------------------------------------------------------
 # GPU efficiency
- 
+# ---------------------------------------------------------------------------
 def _gpu_efficiency(operators: list[dict], latency: dict) -> dict:
     if DEVICE != "cuda":
         return {"available": False, "reason": "No CUDA device detected."}
@@ -282,9 +295,9 @@ def _gpu_efficiency(operators: list[dict], latency: dict) -> dict:
     }
 
 
- 
+# ---------------------------------------------------------------------------
 # Memory health
- 
+# ---------------------------------------------------------------------------
 def _memory_health(operators: list[dict]) -> dict:
     total_cuda_alloc = sum(max(o["cuda_memory_self_bytes"], 0) for o in operators)
     total_cpu_alloc  = sum(max(o["cpu_memory_self_bytes"],  0) for o in operators)
@@ -320,9 +333,9 @@ def _memory_health(operators: list[dict]) -> dict:
     }
 
 
- 
+# ---------------------------------------------------------------------------
 # Transformer detection
- 
+# ---------------------------------------------------------------------------
 def _transformer_analysis(operators: list[dict], category_breakdown: dict) -> dict:
     attn_pct   = category_breakdown.get("attention",  {}).get("percentage", 0.0)
     matmul_pct = category_breakdown.get("matmul_gemm", {}).get("percentage", 0.0)
@@ -356,9 +369,9 @@ def _transformer_analysis(operators: list[dict], category_breakdown: dict) -> di
     }
 
 
- 
+# ---------------------------------------------------------------------------
 # Diagnosis engine
- 
+# ---------------------------------------------------------------------------
 def _diagnose(latency: dict, gpu: dict, memory: dict,
                categories: dict, transformer: dict) -> list[dict]:
     """
@@ -509,9 +522,9 @@ def _diagnose(latency: dict, gpu: dict, memory: dict,
     return bottlenecks
 
 
- 
+# ---------------------------------------------------------------------------
 # Health scoring
- 
+# ---------------------------------------------------------------------------
 def _score_label(score: float) -> str:
     if score >= 80: return "Excellent"
     if score >= 60: return "Good"
@@ -561,9 +574,9 @@ def _health_scores(latency: dict, gpu: dict, memory: dict,
     }
 
 
- 
+# ---------------------------------------------------------------------------
 # Optimization opportunities
- 
+# ---------------------------------------------------------------------------
 def _optimization_opportunities(bottlenecks: list[dict],
                                  transformer: dict, latency: dict) -> list[dict]:
     opps = []
@@ -615,9 +628,9 @@ def _optimization_opportunities(bottlenecks: list[dict],
     return unique
 
 
- 
+# ---------------------------------------------------------------------------
 # Executive summary
- 
+# ---------------------------------------------------------------------------
 def _executive_summary(scores: dict, bottlenecks: list[dict],
                         latency: dict, gpu: dict) -> dict:
     overall = scores["overall"]["score"]
@@ -665,9 +678,9 @@ def _executive_summary(scores: dict, bottlenecks: list[dict],
     }
 
 
- 
+# ---------------------------------------------------------------------------
 # Build full payload
- 
+# ---------------------------------------------------------------------------
 def build_payload(latencies: list[float], prof,
                   model_path_arg: str, input_arg: str) -> dict:
 
@@ -719,8 +732,10 @@ def build_payload(latencies: list[float], prof,
         },
     }
 
+
+# ---------------------------------------------------------------------------
 # JSON output
- 
+# ---------------------------------------------------------------------------
 def write_profile_json(payload: dict):
     PROFILE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
@@ -736,9 +751,9 @@ def write_profile_json(payload: dict):
     print(f"[output] Archive : {history_file}")
 
 
- 
+# ---------------------------------------------------------------------------
 # Terminal report
- 
+# ---------------------------------------------------------------------------
 _SEV_ICON = {"critical": "✖ CRITICAL", "warning": "⚠ WARNING", "info": "● INFO"}
 _SCORE_BAR_WIDTH = 20
 
@@ -746,6 +761,7 @@ _SCORE_BAR_WIDTH = 20
 def _bar(score: float) -> str:
     filled = int(score / 100 * _SCORE_BAR_WIDTH)
     return "█" * filled + "░" * (_SCORE_BAR_WIDTH - filled)
+
 
 def print_terminal_report(payload: dict):
     s   = payload["executive_summary"]
@@ -773,7 +789,7 @@ def print_terminal_report(payload: dict):
     print("\n" + "═" * W)
     print("  ◈  INFERENCE INTELLIGENCE REPORT")
     print("═" * W)
-    print(f"  Model     : {s['model_path_arg'] if 'model_path_arg' in payload['meta'] else '—'}")
+    print(f"  Model     : {payload['meta'].get('model_path_arg', '—')}")
     print(f"  Device    : {payload['meta']['device_name']} ({payload['meta']['device'].upper()})")
     print(f"  Timestamp : {payload['meta']['timestamp_utc']}")
     print(div)
@@ -864,12 +880,33 @@ def print_terminal_report(payload: dict):
     # ── Footer ──────────────────────────────────────────────────────────────
     print("\n" + "═" * W)
     print("  Advanced diagnostics (raw operator table, trace) saved to JSON.")
-    print("  Start browser UI: python web/app.py")
-    print("═" * W + "\n")
+    print("═" * W)
+    print()
+    print("  ┌─────────────────────────────────────────────────────────────────┐")
+    print("  │  View full interactive dashboard in your browser:               │")
+    print("  │                                                                 │")
+    print("  │    ➜   http://127.0.0.1:5000                                    │")
+    print("  │                                                                 │")
+    print("  │  Not running yet?  python web/app.py                            │")
+    print("  └─────────────────────────────────────────────────────────────────┘")
+    print()
+
+    # Try to auto-open the browser (non-blocking)
+    import webbrowser, threading
+    def _open_browser():
+        import time as _t; _t.sleep(1)
+        try:
+            webbrowser.open("http://127.0.0.1:5000")
+        except Exception:
+            pass
+    threading.Thread(target=_open_browser, daemon=True).start()
+    print("  [browser] Attempting to open dashboard automatically …")
+    print()
 
 
- 
+# ---------------------------------------------------------------------------
 # Main
+# ---------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="Model Inference Intelligence Profiler")
     parser.add_argument("--model", required=True, help="HuggingFace Hub ID or local model path")

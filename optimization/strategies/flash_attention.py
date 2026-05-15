@@ -18,8 +18,11 @@ Requirements:
     pip install flash-attn --no-build-isolation   # optional, CUDA + Ampere+ only
 
 Usage (standalone):
-    python flash_attention_strategy.py
-    (model_path and input_ come from cli.window_terminal)
+    python flash_attention_strategy.py --m <model_path> --i "<input_text>"
+
+Engine usage:
+    from flash_attention_strategy import apply_flash_attention
+    model, tokenizer = apply_flash_attention(model, tokenizer)
 """
 
 import gc
@@ -40,6 +43,7 @@ from transformers import (
     AutoConfig,
 )
 
+
 def _resolve_default_inputs() -> tuple[Optional[str], Optional[str]]:
     try:
         from cli.window_terminal import model_path, input_
@@ -51,15 +55,15 @@ def _resolve_default_inputs() -> tuple[Optional[str], Optional[str]]:
 # ─── Attention Backend Enum ───────────────────────────────────────────────────
 
 class AttentionBackend(str, Enum):
-    EAGER  = "eager"           # standard PyTorch attention (baseline)
-    SDPA   = "sdpa"            # torch.nn.functional.scaled_dot_product_attention
-    FLASH2 = "flash_attention_2"  # FlashAttention-2 via flash_attn library
+    EAGER  = "eager"
+    SDPA   = "sdpa"
+    FLASH2 = "flash_attention_2"
 
 
-# Backends that need specific hardware/software
+# Backend priority order: best first
+BACKEND_PRIORITY = [AttentionBackend.FLASH2, AttentionBackend.SDPA, AttentionBackend.EAGER]
+
 CUDA_ONLY_BACKENDS = {AttentionBackend.FLASH2}
-
-# Minimum compute capability for FlashAttention-2 (Ampere = 8.0)
 FA2_MIN_COMPUTE_CAPABILITY = (8, 0)
 
 
@@ -68,8 +72,6 @@ FA2_MIN_COMPUTE_CAPABILITY = (8, 0)
 WARMUP_RUNS    = 3
 TIMED_RUNS     = 10
 MAX_NEW_TOKENS = 50
-
-# Sequence lengths to sweep — flash attention's advantage grows with length
 SEQUENCE_LENGTHS = [128, 256, 512, 1024]
 
 
@@ -122,17 +124,9 @@ class AttentionResult:
 
 @dataclass
 class FlashAttentionComparison:
-    """
-    Holds results across all backends and sequence lengths.
-    Structured so the Pareto engine can consume it directly.
-    """
     results: list[AttentionResult] = field(default_factory=list)
 
-    def get(
-        self,
-        backend: AttentionBackend,
-        sequence_length: int,
-    ) -> Optional[AttentionResult]:
+    def get(self, backend: AttentionBackend, sequence_length: int) -> Optional[AttentionResult]:
         for r in self.results:
             if r.backend == backend and r.sequence_length == sequence_length:
                 return r
@@ -148,17 +142,21 @@ class FlashAttentionComparison:
         return min(self.supported_results(), key=lambda r: r.peak_memory_mb, default=None)
 
     def best_for_throughput(self) -> Optional[AttentionResult]:
-        return max(
-            self.supported_results(),
-            key=lambda r: r.throughput_tokens_per_sec,
-            default=None,
-        )
+        return max(self.supported_results(), key=lambda r: r.throughput_tokens_per_sec, default=None)
+
+    def best_backend(self) -> Optional[AttentionBackend]:
+        """
+        Return the highest-priority backend that has at least one supported result.
+        Priority: FLASH2 > SDPA > EAGER.
+        Used by apply_flash_attention() to pick the backend for model mutation.
+        """
+        supported_backends = {r.backend for r in self.supported_results()}
+        for backend in BACKEND_PRIORITY:
+            if backend in supported_backends:
+                return backend
+        return AttentionBackend.EAGER  # safe fallback
 
     def pareto_metrics(self) -> list[dict]:
-        """
-        Pareto-ready metrics — one entry per (backend, sequence_length) pair.
-        Normalised against eager baseline at the same sequence length.
-        """
         metrics = []
         for r in self.supported_results():
             baseline = self.get(AttentionBackend.EAGER, r.sequence_length)
@@ -167,13 +165,12 @@ class FlashAttentionComparison:
                 "strategy": f"attention:{r.backend.value}@seq{r.sequence_length}",
                 "backend": r.backend.value,
                 "sequence_length": r.sequence_length,
-                "latency_ms": r.mean_latency_ms,            # minimise
-                "memory_mb": r.peak_memory_mb,              # minimise
-                "throughput_tps": r.throughput_tokens_per_sec,  # maximise
-                "cost_proxy": r.mean_latency_ms * r.peak_memory_mb,  # minimise
+                "latency_ms": r.mean_latency_ms,
+                "memory_mb": r.peak_memory_mb,
+                "throughput_tps": r.throughput_tokens_per_sec,
+                "cost_proxy": r.mean_latency_ms * r.peak_memory_mb,
                 "speedup_vs_eager": (
-                    baseline_latency / r.mean_latency_ms
-                    if r.mean_latency_ms > 0 else 0.0
+                    baseline_latency / r.mean_latency_ms if r.mean_latency_ms > 0 else 0.0
                 ),
             })
         return metrics
@@ -223,23 +220,14 @@ def resolve_device() -> torch.device:
 
 
 def check_flash2_available(device: torch.device) -> tuple[bool, str]:
-    """
-    FlashAttention-2 requires:
-      1. CUDA device
-      2. Ampere GPU or newer (compute capability >= 8.0)
-      3. flash_attn package installed
-    Returns (available, reason_if_not).
-    """
     if device.type != "cuda":
         return False, f"FlashAttention-2 requires CUDA (current: {device.type})"
-
     major, minor = torch.cuda.get_device_capability(0)
     if (major, minor) < FA2_MIN_COMPUTE_CAPABILITY:
         return False, (
             f"FlashAttention-2 requires Ampere+ GPU (compute ≥ 8.0), "
             f"current: {major}.{minor}"
         )
-
     try:
         import flash_attn  # noqa: F401
         return True, ""
@@ -251,7 +239,6 @@ def check_flash2_available(device: torch.device) -> tuple[bool, str]:
 
 
 def check_sdpa_available() -> tuple[bool, str]:
-    """SDPA is built into PyTorch >= 2.0."""
     if not hasattr(torch.nn.functional, "scaled_dot_product_attention"):
         return False, "SDPA requires PyTorch >= 2.0"
     return True, ""
@@ -300,13 +287,8 @@ def load_model_for_backend(
     generative: bool,
     dtype: torch.dtype,
 ) -> Optional[torch.nn.Module]:
-    """
-    Load model with the specified attention implementation.
-    HuggingFace exposes this via the `attn_implementation` argument.
-    """
     loader = AutoModelForCausalLM if generative else AutoModelForSequenceClassification
-
-    attn_impl = backend.value  # "eager", "sdpa", or "flash_attention_2"
+    attn_impl = backend.value
 
     try:
         model = loader.from_pretrained(
@@ -334,10 +316,6 @@ def prepare_inputs_at_length(
     target_length: int,
     device: torch.device,
 ) -> dict:
-    """
-    Tokenize the prompt and pad/truncate to exactly `target_length` tokens.
-    This lets us fairly compare attention backends across fixed sequence lengths.
-    """
     if Path(raw_input).is_file():
         with open(raw_input) as f:
             prompt = f.read().strip()
@@ -400,11 +378,9 @@ def profile_one(
     max_new_tokens: int,
 ) -> AttentionResult:
     result = AttentionResult(backend=backend, sequence_length=sequence_length)
-
     label = f"{backend.value} @ seq={sequence_length}"
     print(f"\n[flash_attention] ── {label} ──")
 
-    # Load model for this backend
     reset_memory(device)
     model = load_model_for_backend(source, backend, device, generative, dtype)
 
@@ -416,20 +392,16 @@ def profile_one(
 
     inputs = prepare_inputs_at_length(tokenizer, raw_input, sequence_length, device)
 
-    # Warmup
     print(f"  Warming up ({warmup_runs} runs)...")
     for _ in range(warmup_runs):
         run_inference(model, inputs, device, generative, max_new_tokens)
 
     reset_memory(device)
 
-    # Timed runs
     print(f"  Profiling  ({timed_runs} runs)...")
     tokens_list = []
     for _ in range(timed_runs):
-        latency, tokens = run_inference(
-            model, inputs, device, generative, max_new_tokens
-        )
+        latency, tokens = run_inference(model, inputs, device, generative, max_new_tokens)
         result.latencies_ms.append(latency)
         tokens_list.append(tokens)
 
@@ -476,47 +448,32 @@ def print_report(comparison: FlashAttentionComparison, sequence_lengths: list[in
             )
 
     print("\n" + "=" * 85)
-
     best_lat = comparison.best_for_latency()
     best_mem = comparison.best_for_memory()
     best_thr = comparison.best_for_throughput()
 
     print("  Recommendations:")
     if best_lat:
-        print(
-            f"  🚀 Best latency    → {best_lat.backend.value} @ seq={best_lat.sequence_length} "
-            f"({best_lat.mean_latency_ms:.2f} ms)"
-        )
+        print(f"  🚀 Best latency    → {best_lat.backend.value} @ seq={best_lat.sequence_length} ({best_lat.mean_latency_ms:.2f} ms)")
     if best_mem:
-        print(
-            f"  💾 Best memory     → {best_mem.backend.value} @ seq={best_mem.sequence_length} "
-            f"({best_mem.peak_memory_mb:.1f} MB)"
-        )
+        print(f"  💾 Best memory     → {best_mem.backend.value} @ seq={best_mem.sequence_length} ({best_mem.peak_memory_mb:.1f} MB)")
     if best_thr:
-        print(
-            f"  ⚡ Best throughput  → {best_thr.backend.value} @ seq={best_thr.sequence_length} "
-            f"({best_thr.throughput_tokens_per_sec:.2f} tok/s)"
-        )
+        print(f"  ⚡ Best throughput  → {best_thr.backend.value} @ seq={best_thr.sequence_length} ({best_thr.throughput_tokens_per_sec:.2f} tok/s)")
 
-    # Flash attention note
-    fa2_results = [
-        r for r in comparison.supported_results()
-        if r.backend == AttentionBackend.FLASH2
-    ]
+    fa2_results = [r for r in comparison.supported_results() if r.backend == AttentionBackend.FLASH2]
     if fa2_results:
         avg_speedup = statistics.mean(
-            (comparison.get(AttentionBackend.EAGER, r.sequence_length).mean_latency_ms / r.mean_latency_ms)
+            comparison.get(AttentionBackend.EAGER, r.sequence_length).mean_latency_ms / r.mean_latency_ms
             for r in fa2_results
             if comparison.get(AttentionBackend.EAGER, r.sequence_length)
             and comparison.get(AttentionBackend.EAGER, r.sequence_length).latencies_ms
         )
         print(f"\n  📊 FlashAttention-2 average speedup over eager : {avg_speedup:.2f}×")
-        print(     "     (speedup grows with sequence length — check per-length table above)")
 
     print("=" * 85)
 
 
-# ─── Main Entry Point ─────────────────────────────────────────────────────────
+# ─── Full Strategy Runner (standalone / sweep) ────────────────────────────────
 
 def run_flash_attention_strategy(
     model_path_override: Optional[str] = None,
@@ -528,8 +485,8 @@ def run_flash_attention_strategy(
     max_new_tokens: int = MAX_NEW_TOKENS,
 ) -> FlashAttentionComparison:
     """
-    Entry point for the optimizer engine.
-    Sweeps across attention backends and sequence lengths.
+    Full sweep across backends × sequence lengths.
+    Used for standalone analysis or when the engine calls this directly.
     Returns a FlashAttentionComparison with Pareto-ready metrics.
     """
     default_model_path, default_input = _resolve_default_inputs()
@@ -537,29 +494,24 @@ def run_flash_attention_strategy(
     _input = input_override or default_input
     if not _model_path or not _input:
         raise ValueError(
-            "Missing model/input. Use function overrides or run with: "
-            "python optimization/Flash_attention.py --m <model_path_or_hf_id> --i <input_text_or_file>"
+            "Missing model/input. Pass model_path_override and input_override, "
+            "or run standalone with: python flash_attention_strategy.py --m <model> --i <input>"
         )
-    _seq_lens   = sequence_lengths    or SEQUENCE_LENGTHS
 
-    if backends is None:
-        backends = list(AttentionBackend)
+    _backends  = backends       or list(AttentionBackend)
+    _seq_lens  = sequence_lengths or SEQUENCE_LENGTHS
 
     device = resolve_device()
     source = str(Path(_model_path)) if Path(_model_path).exists() else _model_path
     config = AutoConfig.from_pretrained(source)
     generative = is_generative(config)
-
-    # Dtype: FP16 for GPU (flash attention requires non-FP32), FP32 for CPU
     dtype = torch.float16 if device.type in ("cuda", "xpu", "mps") else torch.float32
 
     print(f"[flash_attention] Model type : {config.model_type} ({'generative' if generative else 'encoder'})")
     print(f"[flash_attention] dtype      : {dtype}")
 
-    # Pre-check backend availability
-    sdpa_ok, sdpa_reason     = check_sdpa_available()
-    fa2_ok,  fa2_reason      = check_flash2_available(device)
-
+    sdpa_ok, sdpa_reason = check_sdpa_available()
+    fa2_ok,  fa2_reason  = check_flash2_available(device)
     availability = {
         AttentionBackend.EAGER:  (True, ""),
         AttentionBackend.SDPA:   (sdpa_ok, sdpa_reason),
@@ -577,20 +529,14 @@ def run_flash_attention_strategy(
     comparison = FlashAttentionComparison()
 
     for seq_len in _seq_lens:
-        for backend in backends:
+        for backend in _backends:
             ok, reason = availability[backend]
-
             if not ok:
-                # Record as unsupported — don't attempt load
-                result = AttentionResult(
-                    backend=backend,
-                    sequence_length=seq_len,
-                    supported=False,
-                    skip_reason=reason,
-                )
-                comparison.results.append(result)
+                comparison.results.append(AttentionResult(
+                    backend=backend, sequence_length=seq_len,
+                    supported=False, skip_reason=reason,
+                ))
                 continue
-
             result = profile_one(
                 source, backend, seq_len, device, tokenizer,
                 _input, generative, dtype,
@@ -602,9 +548,98 @@ def run_flash_attention_strategy(
     return comparison
 
 
+# ─── Engine Adapter ───────────────────────────────────────────────────────────
+
+def apply_flash_attention(
+    model: torch.nn.Module,
+    tokenizer,
+) -> tuple[torch.nn.Module, any]:
+    """
+    Engine-facing adapter.  Signature: (model, tokenizer) → (model, tokenizer).
+
+    Strategy:
+      1. Inspect the device the model is already on.
+      2. Walk BACKEND_PRIORITY (FLASH2 → SDPA → EAGER) and pick the first
+         backend that is available on this device.
+      3. Reload the model from its name_or_path with that attn_implementation.
+         (A reload is necessary because attn_implementation is a load-time flag,
+         not something that can be patched onto an already-instantiated model.)
+      4. Return the reloaded model + the original tokenizer unchanged.
+
+    The engine's profile_combos() already does a fresh load before calling
+    apply_* functions, so the extra reload here is cheap — it just swaps the
+    attention kernel inside the same checkpoint.
+    """
+    device = next(model.parameters()).device
+    source = model.config.name_or_path  # set by from_pretrained automatically
+
+    if not source:
+        warnings.warn(
+            "[apply_flash_attention] model.config.name_or_path is empty — "
+            "cannot reload for attn_implementation swap. Returning model unchanged."
+        )
+        return model, tokenizer
+
+    config     = model.config
+    generative = is_generative(config)
+    dtype      = next(model.parameters()).dtype
+
+    # ── Pick best available backend ──────────────────────────────────────────
+    sdpa_ok,  _ = check_sdpa_available()
+    fa2_ok,   _ = check_flash2_available(device)
+
+    availability = {
+        AttentionBackend.EAGER:  True,
+        AttentionBackend.SDPA:   sdpa_ok,
+        AttentionBackend.FLASH2: fa2_ok,
+    }
+
+    chosen = AttentionBackend.EAGER
+    for backend in BACKEND_PRIORITY:
+        if availability[backend]:
+            chosen = backend
+            break
+
+    print(f"[apply_flash_attention] Chose backend : {chosen.value} "
+          f"(device={device.type}, dtype={dtype})")
+
+    # ── Reload with chosen backend ───────────────────────────────────────────
+    # Unload current model first to free VRAM before loading the new one
+    del model
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    new_model = load_model_for_backend(
+        source   = source,
+        backend  = chosen,
+        device   = device,
+        generative = generative,
+        dtype    = dtype,
+    )
+
+    if new_model is None:
+        # load_model_for_backend already warned; fall back to EAGER
+        warnings.warn(
+            f"[apply_flash_attention] Reload with {chosen.value} failed. "
+            "Falling back to EAGER."
+        )
+        new_model = load_model_for_backend(
+            source=source, backend=AttentionBackend.EAGER,
+            device=device, generative=generative, dtype=dtype,
+        )
+
+    return new_model, tokenizer
+
+
+# ─── CLI Entry Point ──────────────────────────────────────────────────────────
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--m", "-model_path", dest="model_path")
-    parser.add_argument("--i", "-input", dest="input_")
+    parser.add_argument("--i", "-input",      dest="input_")
     args = parser.parse_args()
-    run_flash_attention_strategy(model_path_override=args.model_path, input_override=args.input_)
+    run_flash_attention_strategy(
+        model_path_override=args.model_path,
+        input_override=args.input_,
+    )

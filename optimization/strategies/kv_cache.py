@@ -12,8 +12,11 @@ Requirements:
     pip install torch transformers
 
 Usage (standalone):
-    python kv_cache_strategy.py
-    (model_path and other config come from cli.window_terminal)
+    python kv_cache_strategy.py --m <model_path> --i "<input_text>"
+
+Engine usage:
+    from kv_cache_strategy import apply_kv_cache
+    model, tokenizer = apply_kv_cache(model, tokenizer)
 """
 
 import time
@@ -27,6 +30,7 @@ from typing import Optional
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
 
+
 def _resolve_default_inputs() -> tuple[Optional[str], Optional[str]]:
     try:
         from cli.window_terminal import model_path, input_
@@ -37,9 +41,9 @@ def _resolve_default_inputs() -> tuple[Optional[str], Optional[str]]:
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
-WARMUP_RUNS   = 3
-TIMED_RUNS    = 10
-MAX_NEW_TOKENS = 50   # how many tokens to generate per run
+WARMUP_RUNS    = 3
+TIMED_RUNS     = 10
+MAX_NEW_TOKENS = 50
 
 
 # ─── Result Dataclass ─────────────────────────────────────────────────────────
@@ -47,7 +51,7 @@ MAX_NEW_TOKENS = 50   # how many tokens to generate per run
 @dataclass
 class KVCacheResult:
     """Holds profiling results for one KV cache configuration."""
-    label: str                          # e.g. "with_kv_cache" or "without_kv_cache"
+    label: str
     latencies_ms: list[float] = field(default_factory=list)
     peak_memory_mb: float = 0.0
     tokens_generated: int = 0
@@ -68,7 +72,7 @@ class KVCacheResult:
     def throughput_tokens_per_sec(self) -> float:
         if self.mean_latency_ms == 0:
             return 0.0
-        return (self.tokens_generated / (self.mean_latency_ms / 1000))
+        return self.tokens_generated / (self.mean_latency_ms / 1000)
 
     def to_dict(self) -> dict:
         return {
@@ -93,10 +97,10 @@ def resolve_device() -> torch.device:
         print(f"[device] NVIDIA GPU : {props.name} ({props.total_memory / 1e9:.1f} GB)")
     elif hasattr(torch, "xpu") and torch.xpu.is_available():
         device = torch.device("xpu")
-        print(f"[device] Intel XPU detected.")
+        print("[device] Intel XPU detected.")
     elif torch.backends.mps.is_available():
         device = torch.device("mps")
-        print(f"[device] Apple MPS detected.")
+        print("[device] Apple MPS detected.")
     else:
         device = torch.device("cpu")
         print("[device] No GPU found — running on CPU.")
@@ -104,7 +108,6 @@ def resolve_device() -> torch.device:
 
 
 def sync(device: torch.device):
-    """Synchronise device stream before wall-clock timing."""
     if device.type == "cuda":
         torch.cuda.synchronize()
     elif device.type == "mps":
@@ -114,10 +117,6 @@ def sync(device: torch.device):
 # ─── Model Loading ────────────────────────────────────────────────────────────
 
 def is_decoder_only(config: AutoConfig) -> bool:
-    """
-    Check if the model architecture is decoder-only (autoregressive).
-    KV caching is only meaningful for these — encoders like BERT don't generate.
-    """
     decoder_only_types = {
         "gpt2", "gpt_neo", "gpt_neox", "gptj", "bloom",
         "llama", "mistral", "falcon", "opt", "phi", "gemma",
@@ -131,21 +130,16 @@ def load_model_and_tokenizer(
     path: str,
     device: torch.device,
 ) -> tuple[AutoModelForCausalLM, AutoTokenizer]:
-    """
-    Load a HuggingFace causal LM and its tokenizer.
-    `path` can be a local directory or a HuggingFace model ID.
-    """
     resolved = Path(path)
-    source = str(resolved) if resolved.exists() else path  # local vs HF hub
+    source = str(resolved) if resolved.exists() else path
 
     print(f"[loader] Loading model from : {source}")
-
     config = AutoConfig.from_pretrained(source)
 
     if not is_decoder_only(config):
         warnings.warn(
             f"[loader] Model type '{config.model_type}' may not be decoder-only. "
-            "KV caching is designed for autoregressive generation — results may be misleading.",
+            "KV caching is designed for autoregressive generation.",
             stacklevel=2,
         )
 
@@ -159,7 +153,7 @@ def load_model_and_tokenizer(
         device_map=device.type if device.type == "cuda" else None,
     )
 
-    if device.type != "cuda":  # device_map handles cuda placement
+    if device.type != "cuda":
         model = model.to(device)
 
     model.eval()
@@ -171,17 +165,13 @@ def load_model_and_tokenizer(
 # ─── Input Preparation ────────────────────────────────────────────────────────
 
 def prepare_prompt(raw_input: str, tokenizer: AutoTokenizer, device: torch.device) -> dict:
-    """
-    Tokenize the prompt. `raw_input` can be a plain string or a path to a .txt file.
-    """
     if Path(raw_input).is_file():
-        with open(raw_input, "r") as f:
+        with open(raw_input) as f:
             prompt = f.read().strip()
     else:
         prompt = raw_input
 
     print(f"[input] Prompt : '{prompt[:80]}{'...' if len(prompt) > 80 else ''}'")
-
     tokens = tokenizer(prompt, return_tensors="pt")
     return {k: v.to(device) for k, v in tokens.items()}
 
@@ -195,10 +185,6 @@ def run_single_generation(
     use_cache: bool,
     max_new_tokens: int,
 ) -> tuple[float, int]:
-    """
-    Run one generation pass.
-    Returns (latency_ms, tokens_generated).
-    """
     sync(device)
     t0 = time.perf_counter()
 
@@ -206,20 +192,18 @@ def run_single_generation(
         output = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
-            use_cache=use_cache,        # ← the key toggle
-            do_sample=False,            # greedy for reproducibility
+            use_cache=use_cache,
+            do_sample=False,
             pad_token_id=model.config.eos_token_id,
         )
 
     sync(device)
     latency_ms = (time.perf_counter() - t0) * 1000
     tokens_generated = output.shape[-1] - inputs["input_ids"].shape[-1]
-
     return latency_ms, tokens_generated
 
 
 def measure_peak_memory(device: torch.device) -> float:
-    """Return peak GPU memory allocated in MB."""
     if device.type == "cuda":
         return torch.cuda.max_memory_allocated() / 1e6
     elif device.type == "mps":
@@ -244,21 +228,14 @@ def profile_kv_cache(
     timed_runs: int = TIMED_RUNS,
     max_new_tokens: int = MAX_NEW_TOKENS,
 ) -> KVCacheResult:
-    """
-    Profile generation with or without KV cache.
-    Returns a populated KVCacheResult.
-    """
     result = KVCacheResult(label=label)
 
-    # Warmup
     print(f"\n[{label}] Warming up for {warmup_runs} runs...")
     for _ in range(warmup_runs):
         run_single_generation(model, inputs, device, use_cache, max_new_tokens)
 
-    # Reset memory stats before timed runs
     reset_memory_stats(device)
 
-    # Timed runs
     print(f"[{label}] Profiling for {timed_runs} runs...")
     tokens_per_run = []
     for _ in range(timed_runs):
@@ -270,7 +247,6 @@ def profile_kv_cache(
 
     result.tokens_generated = int(statistics.mean(tokens_per_run))
     result.peak_memory_mb = measure_peak_memory(device)
-
     return result
 
 
@@ -289,7 +265,6 @@ class KVCacheComparison:
 
     @property
     def memory_overhead_mb(self) -> float:
-        """Extra memory used by KV cache (positive = cache uses more memory)."""
         return self.with_cache.peak_memory_mb - self.without_cache.peak_memory_mb
 
     @property
@@ -302,10 +277,6 @@ class KVCacheComparison:
         ) * 100
 
     def recommend(self) -> str:
-        """
-        Simple rule-based recommendation.
-        In the full optimizer this feeds into the Pareto engine.
-        """
         if self.latency_speedup >= 1.1:
             return (
                 f"✅  Use KV cache — {self.latency_speedup:.2f}× faster "
@@ -358,7 +329,7 @@ def print_report(comparison: KVCacheComparison):
     print("=" * 65)
 
 
-# ─── Main ─────────────────────────────────────────────────────────────────────
+# ─── Full Strategy Runner (standalone) ───────────────────────────────────────
 
 def run_kv_cache_strategy(
     model_path_override: Optional[str] = None,
@@ -368,40 +339,33 @@ def run_kv_cache_strategy(
     timed_runs: int = TIMED_RUNS,
 ) -> KVCacheComparison:
     """
-    Entry point for the optimizer engine to call this strategy.
-    Can also be run standalone via __main__.
-    Returns a KVCacheComparison for the Pareto engine to consume.
+    Full profiling sweep: runs with_cache vs without_cache and reports.
+    Used for standalone analysis.
+    Returns a KVCacheComparison for downstream consumption.
     """
     default_model_path, default_input = _resolve_default_inputs()
     _model_path = model_path_override or default_model_path
     _input = input_override or default_input
     if not _model_path or not _input:
         raise ValueError(
-            "Missing model/input. Use function overrides or run with: "
-            "python optimization/kv_cache.py --m <model_path_or_hf_id> --i <input_text_or_file>"
+            "Missing model/input. Pass model_path_override and input_override, "
+            "or run standalone with: python kv_cache_strategy.py --m <model> --i <input>"
         )
 
     device = resolve_device()
     model, tokenizer = load_model_and_tokenizer(_model_path, device)
     inputs = prepare_prompt(_input, tokenizer, device)
 
-    # Profile without KV cache (baseline)
     result_no_cache = profile_kv_cache(
         model, inputs, device,
-        use_cache=False,
-        label="without_kv_cache",
-        warmup_runs=warmup_runs,
-        timed_runs=timed_runs,
+        use_cache=False, label="without_kv_cache",
+        warmup_runs=warmup_runs, timed_runs=timed_runs,
         max_new_tokens=max_new_tokens,
     )
-
-    # Profile with KV cache
     result_with_cache = profile_kv_cache(
         model, inputs, device,
-        use_cache=True,
-        label="with_kv_cache",
-        warmup_runs=warmup_runs,
-        timed_runs=timed_runs,
+        use_cache=True, label="with_kv_cache",
+        warmup_runs=warmup_runs, timed_runs=timed_runs,
         max_new_tokens=max_new_tokens,
     )
 
@@ -409,14 +373,103 @@ def run_kv_cache_strategy(
         without_cache=result_no_cache,
         with_cache=result_with_cache,
     )
-
     print_report(comparison)
     return comparison
 
 
+# ─── Engine Adapter ───────────────────────────────────────────────────────────
+
+class _KVCacheEnabledModel(torch.nn.Module):
+    """
+    Thin wrapper that forces use_cache=True on every generate() call.
+
+    Why a wrapper instead of patching model.config.use_cache?
+    model.config.use_cache is a default hint, but callers can still override
+    it by passing use_cache=False to generate(). This wrapper intercepts
+    generate() directly, making the strategy's effect unconditional and
+    explicit — exactly what the engine needs for a fair per-combo comparison.
+
+    It also preserves the original model untouched so other strategies
+    composing on top of this one see a clean nn.Module interface.
+    """
+
+    def __init__(self, model: torch.nn.Module):
+        super().__init__()
+        self._model = model
+        # Expose config and other attributes the engine and profiler expect
+        self.config = model.config
+
+    def forward(self, *args, **kwargs):
+        return self._model(*args, **kwargs)
+
+    def generate(self, *args, **kwargs):
+        # Force KV cache on — override any caller-supplied value
+        kwargs["use_cache"] = True
+        return self._model.generate(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        # Transparent attribute delegation so the profiler can call
+        # model.parameters(), model.eval(), etc. without knowing about the wrapper
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._model, name)
+
+
+def apply_kv_cache(
+    model: torch.nn.Module,
+    tokenizer,
+) -> tuple[torch.nn.Module, any]:
+    """
+    Engine-facing adapter. Signature: (model, tokenizer) → (model, tokenizer).
+
+    Strategy:
+      - KV caching is a generate()-time flag (use_cache=True), NOT a
+        load-time option. No model reload is needed.
+      - We also set model.config.use_cache = True as a belt-and-suspenders
+        default so HuggingFace internals respect it too.
+      - The model is wrapped in _KVCacheEnabledModel to make use_cache=True
+        unconditional and robust to any caller overriding it.
+
+    Note: KV cache is only meaningful for decoder-only (generative) models.
+    For encoder models the wrapper is still applied harmlessly — generate()
+    won't be called by the profiler on those anyway.
+    """
+    config = getattr(model, "config", None)
+
+    # Check if architecture is decoder-only and warn if not
+    if config is not None:
+        decoder_only_types = {
+            "gpt2", "gpt_neo", "gpt_neox", "gptj", "bloom",
+            "llama", "mistral", "falcon", "opt", "phi", "gemma",
+            "qwen2", "stablelm", "mpt",
+        }
+        model_type = getattr(config, "model_type", "").lower()
+        is_decoder = any(d in model_type for d in decoder_only_types)
+
+        if not is_decoder:
+            warnings.warn(
+                f"[apply_kv_cache] Model type '{model_type}' may not support "
+                "KV caching. Strategy applied but may have no effect.",
+                stacklevel=2,
+            )
+
+        # Set the config default so HuggingFace internals respect it
+        config.use_cache = True
+
+    print(f"[apply_kv_cache] KV cache enabled on {getattr(config, 'model_type', 'unknown')} model.")
+    wrapped = _KVCacheEnabledModel(model)
+    return wrapped, tokenizer
+
+
+# ─── CLI Entry Point ──────────────────────────────────────────────────────────
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--m", "-model_path", dest="model_path")
-    parser.add_argument("--i", "-input", dest="input_")
+    parser.add_argument("--i", "-input",      dest="input_")
     args = parser.parse_args()
-    run_kv_cache_strategy(model_path_override=args.model_path, input_override=args.input_)
+    run_kv_cache_strategy(
+        model_path_override=args.model_path,
+        input_override=args.input_,
+    )

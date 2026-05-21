@@ -296,3 +296,5 @@ if __name__ == "__main__":
         model_source = "openai-community/gpt2",
         input_text   = "write a poem on 'I miss you'",
     )
+    print("=" * 40)
+    print(fronts)

@@ -1,0 +1,2 @@
+- [Project overview](project-overview.md) — what the inference optimizer is and how its parts fit together
+- [Refactor decisions](refactor-decisions.md) — approved plan for the 2026 plugin/exporter refactor

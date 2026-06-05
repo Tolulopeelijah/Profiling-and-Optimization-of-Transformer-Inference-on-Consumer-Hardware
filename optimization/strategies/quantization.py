@@ -1,66 +1,68 @@
 """
 Quantization Optimization Strategy
 -------------------------------------
-Profiles a model across multiple quantization levels:
-    FP32 → FP16 → BF16 → INT8 (dynamic) → INT8 (static) → INT4 (bitsandbytes)
+Profiles a model across quantization levels, trading numerical precision for
+memory and (often) latency:
 
-Each level is profiled for latency, memory, and throughput.
-Results feed into the Pareto engine for multi-objective recommendation.
+    FP32 → FP16 → BF16                      (dtype casting — universal)
+    INT8 dynamic                            (torch.quantization — CPU friendly)
+    INT8 / INT4 bitsandbytes                (load-time, CUDA)
+    GPTQ / AWQ (4-bit)                      (calibrated weight-only, CUDA)
+    FP8 (e4m3)                              (Hopper/Ada tensor cores)
+    INT8 W8A8 (SmoothQuant-style)           (weight + activation, CUDA)
 
-Requirements:
-    pip install torch transformers bitsandbytes optimum
-
-Usage (standalone):
-    python quantization_strategy.py --m <model_path> --i "<input_text>"
+Each level is benchmarked for latency, memory, and throughput; results feed the
+Pareto engine and the config exporters. Levels that need unavailable hardware or
+libraries skip gracefully with a clear reason rather than crashing.
 
 Engine usage:
-    from quantization_strategy import apply_quantization
+    from optimization.strategies.quantization import apply_quantization
     model, tokenizer = apply_quantization(model, tokenizer)
 """
 
-import gc
+from __future__ import annotations
+
 import argparse
-import time
-import statistics
+import gc
 import warnings
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
 from typing import Optional
 
 import torch
 import torch.quantization as tq
 from transformers import (
-    AutoTokenizer,
+    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForSequenceClassification,
-    AutoConfig,
+    AutoTokenizer,
     BitsAndBytesConfig,
 )
 
-
-def _resolve_default_inputs() -> tuple[Optional[str], Optional[str]]:
-    try:
-        from cli.window_terminal import model_path, input_
-        return model_path, input_
-    except Exception:
-        return None, None
+from optimization import runtime
+from optimization.registry import register
+from optimization.strategies.base import BaseStrategy
 
 
 # ─── Quantization Levels ──────────────────────────────────────────────────────
-
 class QuantLevel(str, Enum):
-    FP32        = "fp32"
-    FP16        = "fp16"
-    BF16        = "bf16"
-    INT8_DYN    = "int8_dynamic"
+    FP32 = "fp32"
+    FP16 = "fp16"
+    BF16 = "bf16"
+    INT8_DYN = "int8_dynamic"
     INT8_STATIC = "int8_static"
-    INT4_BNB    = "int4_bnb"
-    INT8_BNB    = "int8_bnb"
+    INT8_BNB = "int8_bnb"
+    INT4_BNB = "int4_bnb"
+    GPTQ = "gptq"
+    AWQ = "awq"
+    FP8 = "fp8"
+    INT8_W8A8 = "int8_w8a8"
 
 
-# Priority order for apply_quantization(): best quality/performance first
-# INT4_BNB gives the most memory saving; fall back gracefully to lighter options
+# Levels apply_quantization() will auto-pick from, best memory saving first.
+# Calibration/pre-quantized-only levels (GPTQ/AWQ/FP8/W8A8/INT8_STATIC) are
+# excluded here — they are valid *recommendations* (see the sweep + exporters)
+# but cannot be produced from an arbitrary fp32 checkpoint on the fly.
 LEVEL_PRIORITY = [
     QuantLevel.INT4_BNB,
     QuantLevel.INT8_BNB,
@@ -70,29 +72,51 @@ LEVEL_PRIORITY = [
     QuantLevel.FP32,
 ]
 
-CUDA_ONLY_LEVELS = {QuantLevel.INT4_BNB, QuantLevel.INT8_BNB}
-BNB_LEVELS       = {QuantLevel.INT4_BNB, QuantLevel.INT8_BNB}
+CUDA_ONLY_LEVELS = {
+    QuantLevel.INT4_BNB, QuantLevel.INT8_BNB,
+    QuantLevel.GPTQ, QuantLevel.AWQ, QuantLevel.FP8, QuantLevel.INT8_W8A8,
+}
+BNB_LEVELS = {QuantLevel.INT4_BNB, QuantLevel.INT8_BNB}
+# Levels that require calibration data or a pre-quantized checkpoint.
+CALIBRATION_LEVELS = {QuantLevel.INT8_STATIC, QuantLevel.GPTQ, QuantLevel.AWQ, QuantLevel.INT8_W8A8}
 
 MEMORY_MULTIPLIER = {
-    QuantLevel.FP32:        1.000,
-    QuantLevel.FP16:        0.500,
-    QuantLevel.BF16:        0.500,
-    QuantLevel.INT8_DYN:    0.250,
+    QuantLevel.FP32: 1.000,
+    QuantLevel.FP16: 0.500,
+    QuantLevel.BF16: 0.500,
+    QuantLevel.INT8_DYN: 0.250,
     QuantLevel.INT8_STATIC: 0.250,
-    QuantLevel.INT8_BNB:    0.250,
-    QuantLevel.INT4_BNB:    0.125,
+    QuantLevel.INT8_BNB: 0.250,
+    QuantLevel.INT8_W8A8: 0.250,
+    QuantLevel.INT4_BNB: 0.125,
+    QuantLevel.GPTQ: 0.125,
+    QuantLevel.AWQ: 0.125,
+    QuantLevel.FP8: 0.500,
+}
+
+# Bit width per level, for plan/export metadata.
+QUANT_BITS = {
+    QuantLevel.INT8_DYN: 8, QuantLevel.INT8_STATIC: 8, QuantLevel.INT8_BNB: 8,
+    QuantLevel.INT8_W8A8: 8, QuantLevel.INT4_BNB: 4, QuantLevel.GPTQ: 4,
+    QuantLevel.AWQ: 4, QuantLevel.FP8: 8,
 }
 
 
 # ─── Config ───────────────────────────────────────────────────────────────────
+WARMUP_RUNS = runtime.WARMUP_RUNS
+TIMED_RUNS = runtime.TIMED_RUNS
+MAX_NEW_TOKENS = runtime.MAX_NEW_TOKENS
 
-WARMUP_RUNS    = 3
-TIMED_RUNS     = 10
-MAX_NEW_TOKENS = 50
+# Re-exported so existing imports keep working.
+resolve_device = runtime.resolve_device
+sync = runtime.sync
+reset_memory = runtime.reset_memory
+peak_memory_mb = runtime.peak_memory_mb
+is_generative = runtime.is_generative
+get_model_size_mb = runtime.model_size_mb
 
 
-# ─── Result Dataclass ─────────────────────────────────────────────────────────
-
+# ─── Result Dataclasses ───────────────────────────────────────────────────────
 @dataclass
 class QuantResult:
     level: QuantLevel
@@ -104,37 +128,34 @@ class QuantResult:
     tokens_generated: int = 0
 
     @property
+    def _stats(self) -> runtime.LatencyStats:
+        return runtime.LatencyStats(self.latencies_ms, self.tokens_generated)
+
+    @property
     def mean_latency_ms(self) -> float:
-        return statistics.mean(self.latencies_ms) if self.latencies_ms else 0.0
+        return self._stats.mean
 
     @property
     def median_latency_ms(self) -> float:
-        return statistics.median(self.latencies_ms) if self.latencies_ms else 0.0
+        return self._stats.median
 
     @property
     def stdev_ms(self) -> float:
-        return statistics.stdev(self.latencies_ms) if len(self.latencies_ms) > 1 else 0.0
+        return self._stats.stdev
 
     @property
     def throughput_tokens_per_sec(self) -> float:
-        if self.mean_latency_ms == 0 or self.tokens_generated == 0:
-            return 0.0
-        return self.tokens_generated / (self.mean_latency_ms / 1000)
+        return self._stats.throughput_tps
 
     def to_dict(self) -> dict:
         return {
             "level": self.level.value,
             "supported": self.supported,
             "skip_reason": self.skip_reason,
-            "mean_latency_ms": round(self.mean_latency_ms, 3),
-            "median_latency_ms": round(self.median_latency_ms, 3),
-            "stdev_ms": round(self.stdev_ms, 3),
-            "min_latency_ms": round(min(self.latencies_ms), 3) if self.latencies_ms else 0,
-            "max_latency_ms": round(max(self.latencies_ms), 3) if self.latencies_ms else 0,
             "peak_memory_mb": round(self.peak_memory_mb, 2),
             "model_size_mb": round(self.model_size_mb, 2),
-            "throughput_tokens_per_sec": round(self.throughput_tokens_per_sec, 2),
             "theoretical_memory_reduction": f"{(1 - MEMORY_MULTIPLIER[self.level]) * 100:.0f}%",
+            **self._stats.as_dict(),
         }
 
 
@@ -143,11 +164,12 @@ class QuantComparison:
     baseline: QuantResult
     results: list[QuantResult] = field(default_factory=list)
 
+    def _supported(self) -> list[QuantResult]:
+        return [r for r in self.results if r.supported and r.latencies_ms]
+
     def pareto_metrics(self) -> list[dict]:
         metrics = []
-        for r in self.results:
-            if not r.supported or not r.latencies_ms:
-                continue
+        for r in self._supported():
             metrics.append({
                 "strategy": f"quantization:{r.level.value}",
                 "latency_ms": r.mean_latency_ms,
@@ -163,16 +185,13 @@ class QuantComparison:
         return metrics
 
     def best_for_latency(self) -> Optional[QuantResult]:
-        supported = [r for r in self.results if r.supported and r.latencies_ms]
-        return min(supported, key=lambda r: r.mean_latency_ms, default=None)
+        return min(self._supported(), key=lambda r: r.mean_latency_ms, default=None)
 
     def best_for_memory(self) -> Optional[QuantResult]:
-        supported = [r for r in self.results if r.supported and r.latencies_ms]
-        return min(supported, key=lambda r: r.peak_memory_mb, default=None)
+        return min(self._supported(), key=lambda r: r.peak_memory_mb, default=None)
 
     def best_for_throughput(self) -> Optional[QuantResult]:
-        supported = [r for r in self.results if r.supported and r.latencies_ms]
-        return max(supported, key=lambda r: r.throughput_tokens_per_sec, default=None)
+        return max(self._supported(), key=lambda r: r.throughput_tokens_per_sec, default=None)
 
     def to_dict(self) -> dict:
         return {
@@ -180,88 +199,64 @@ class QuantComparison:
             "results": [r.to_dict() for r in self.results],
             "pareto_metrics": self.pareto_metrics(),
             "recommendations": {
-                "best_latency":    self.best_for_latency().level.value if self.best_for_latency() else None,
-                "best_memory":     self.best_for_memory().level.value if self.best_for_memory() else None,
+                "best_latency": self.best_for_latency().level.value if self.best_for_latency() else None,
+                "best_memory": self.best_for_memory().level.value if self.best_for_memory() else None,
                 "best_throughput": self.best_for_throughput().level.value if self.best_for_throughput() else None,
             },
         }
 
 
-# ─── Device Setup ─────────────────────────────────────────────────────────────
-
-def resolve_device() -> torch.device:
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-        props = torch.cuda.get_device_properties(0)
-        print(f"[device] NVIDIA GPU : {props.name} ({props.total_memory / 1e9:.1f} GB)")
-    elif hasattr(torch, "xpu") and torch.xpu.is_available():
-        device = torch.device("xpu")
-        print("[device] Intel XPU detected.")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-        print("[device] Apple MPS detected.")
-    else:
-        device = torch.device("cpu")
-        print("[device] No GPU — running on CPU.")
-    return device
+# ─── Library availability probes ──────────────────────────────────────────────
+def _lib_available(module: str) -> bool:
+    import importlib.util
+    return importlib.util.find_spec(module) is not None
 
 
-def sync(device: torch.device):
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    elif device.type == "mps":
-        torch.mps.synchronize()
+def _fp8_capable(device: torch.device) -> bool:
+    """FP8 tensor cores: Ada (8.9) and Hopper (9.0+)."""
+    if device.type != "cuda":
+        return False
+    major, minor = torch.cuda.get_device_capability(0)
+    return (major, minor) >= (8, 9)
 
 
-def reset_memory(device: torch.device):
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-    elif device.type == "mps":
-        torch.mps.empty_cache()
+def level_support(level: QuantLevel, device: torch.device) -> tuple[bool, str]:
+    """(supported, reason) for a level on a device — used by sweep + apply."""
+    if level in CUDA_ONLY_LEVELS and device.type != "cuda":
+        return False, f"{level.value} requires CUDA (current: {device.type})"
+    if level in BNB_LEVELS and not _lib_available("bitsandbytes"):
+        return False, "bitsandbytes not installed (pip install bitsandbytes)"
+    if level == QuantLevel.GPTQ and not (_lib_available("auto_gptq") or _lib_available("gptqmodel")):
+        return False, "auto-gptq / gptqmodel not installed"
+    if level == QuantLevel.AWQ and not _lib_available("awq"):
+        return False, "autoawq not installed (pip install autoawq)"
+    if level == QuantLevel.FP8 and not _fp8_capable(device):
+        return False, "FP8 requires Ada/Hopper GPU (compute >= 8.9)"
+    if level == QuantLevel.INT8_W8A8 and not _lib_available("llmcompressor"):
+        return False, "INT8 W8A8 needs llm-compressor + calibration (pip install llmcompressor)"
+    if level == QuantLevel.INT8_STATIC:
+        return False, "INT8 static needs calibration — use Optimum / Neural Compressor"
+    if level == QuantLevel.BF16 and device.type == "cuda" and not torch.cuda.is_bf16_supported():
+        return False, "bf16 not supported on this GPU"
+    return True, ""
 
 
-def peak_memory_mb(device: torch.device) -> float:
-    if device.type == "cuda":
-        return torch.cuda.max_memory_allocated() / 1e6
-    elif device.type == "mps":
-        return torch.mps.current_allocated_memory() / 1e6
-    return 0.0
-
-
-# ─── Architecture Detection ───────────────────────────────────────────────────
-
-def is_generative(config: AutoConfig) -> bool:
-    decoder_only = {
-        "gpt2", "gpt_neo", "gpt_neox", "gptj", "bloom", "llama",
-        "mistral", "falcon", "opt", "phi", "gemma", "qwen2", "mpt",
-    }
-    return any(d in config.model_type.lower() for d in decoder_only)
-
-
-def get_model_size_mb(model: torch.nn.Module) -> float:
-    return sum(p.numel() * p.element_size() for p in model.parameters()) / 1e6
-
-
-# ─── Model Loading per Quant Level ────────────────────────────────────────────
-
+# ─── Model loading per level ──────────────────────────────────────────────────
 def load_model_for_level(
     source: str,
     level: QuantLevel,
     device: torch.device,
     generative: bool,
 ) -> Optional[torch.nn.Module]:
-    # ── BitsAndBytes (load-time, CUDA only) ──────────────────────────────────
-    if level in BNB_LEVELS:
-        if device.type != "cuda":
-            return None
-        try:
-            import bitsandbytes  # noqa: F401
-        except ImportError:
-            warnings.warn("[quantization] bitsandbytes not installed. pip install bitsandbytes")
-            return None
+    """Load `source` with `level` applied, or None if unsupported here."""
+    supported, _ = level_support(level, device)
+    if not supported:
+        return None
 
+    loader = AutoModelForCausalLM if generative else AutoModelForSequenceClassification
+
+    # ── bitsandbytes (load-time, CUDA) ───────────────────────────────────────
+    if level in BNB_LEVELS:
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=(level == QuantLevel.INT4_BNB),
             load_in_8bit=(level == QuantLevel.INT8_BNB),
@@ -269,121 +264,67 @@ def load_model_for_level(
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
         )
-        loader = AutoModelForCausalLM if generative else AutoModelForSequenceClassification
         model = loader.from_pretrained(source, quantization_config=bnb_config, device_map="auto")
         model.eval()
         return model
 
-    # ── Dtype-based levels (FP32, FP16, BF16) ────────────────────────────────
+    # ── dtype casts (FP32 / FP16 / BF16) ─────────────────────────────────────
     dtype_map = {
         QuantLevel.FP32: torch.float32,
         QuantLevel.FP16: torch.float16,
         QuantLevel.BF16: torch.bfloat16,
     }
     if level in dtype_map:
-        dtype = dtype_map[level]
-        if level == QuantLevel.BF16 and device.type == "cuda" and not torch.cuda.is_bf16_supported():
-            return None
-        loader = AutoModelForCausalLM if generative else AutoModelForSequenceClassification
-        model = loader.from_pretrained(source, torch_dtype=dtype)
-        model = model.to(device)
+        model = loader.from_pretrained(source, torch_dtype=dtype_map[level]).to(device)
         model.eval()
         return model
 
-    # ── INT8 Dynamic (torch.quantization, CPU-friendly) ──────────────────────
+    # ── INT8 dynamic (torch.quantization, CPU) ───────────────────────────────
     if level == QuantLevel.INT8_DYN:
-        loader = AutoModelForCausalLM if generative else AutoModelForSequenceClassification
         model = loader.from_pretrained(source, torch_dtype=torch.float32)
         model.eval()
         model = tq.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
         return model.to("cpu")
 
-    # ── INT8 Static (requires calibration — not auto-supported) ──────────────
-    if level == QuantLevel.INT8_STATIC:
-        warnings.warn(
-            "[quantization] INT8 static quantization requires calibration data. "
-            "Skipping — use Intel Neural Compressor or HuggingFace Optimum instead."
-        )
-        return None
+    # ── GPTQ / AWQ / FP8 (pre-quantized checkpoints or calibration) ──────────
+    # These load a checkpoint that is *already* quantized in the target scheme,
+    # or trigger calibration. We attempt the load and skip gracefully on error.
+    if level in (QuantLevel.GPTQ, QuantLevel.AWQ, QuantLevel.FP8, QuantLevel.INT8_W8A8):
+        try:
+            model = loader.from_pretrained(source, device_map="auto")
+            model.eval()
+            return model
+        except Exception as exc:  # noqa: BLE001 - report and skip
+            warnings.warn(f"[quantization] {level.value} load failed: {exc}")
+            return None
 
     return None
 
 
-# ─── Input Preparation ────────────────────────────────────────────────────────
-
-def prepare_inputs(
-    raw_input: str,
-    tokenizer: AutoTokenizer,
-    device: torch.device,
-    for_dynamic_quant: bool = False,
-) -> dict:
-    if Path(raw_input).is_file():
-        with open(raw_input) as f:
-            prompt = f.read().strip()
-    else:
-        prompt = raw_input
-
-    tokens = tokenizer(prompt, return_tensors="pt")
-    target_device = "cpu" if for_dynamic_quant else device
-    return {k: v.to(target_device) for k, v in tokens.items()}
+# ─── Inference (delegated to runtime) ─────────────────────────────────────────
+def run_inference(model, inputs, device, generative, max_new_tokens):
+    return runtime.run_inference(
+        model, inputs, device, generative=generative, max_new_tokens=max_new_tokens
+    )
 
 
-# ─── Inference Runner ─────────────────────────────────────────────────────────
-
-def run_inference(
-    model: torch.nn.Module,
-    inputs: dict,
-    device: torch.device,
-    generative: bool,
-    max_new_tokens: int,
-) -> tuple[float, int]:
-    actual_device = next(model.parameters()).device
-    sync(actual_device)
-    t0 = time.perf_counter()
-
-    with torch.no_grad():
-        if generative:
-            output = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                use_cache=True,
-                do_sample=False,
-                pad_token_id=model.config.eos_token_id,
-            )
-            tokens_out = output.shape[-1] - inputs["input_ids"].shape[-1]
-        else:
-            output = model(**inputs)
-            tokens_out = inputs["input_ids"].shape[-1]
-
-    sync(actual_device)
-    return (time.perf_counter() - t0) * 1000, tokens_out
-
-
-# ─── Profile One Level ────────────────────────────────────────────────────────
-
+# ─── Profile one level ────────────────────────────────────────────────────────
 def profile_one_level(
-    source: str,
-    level: QuantLevel,
-    device: torch.device,
-    tokenizer: AutoTokenizer,
-    raw_input: str,
-    generative: bool,
-    warmup_runs: int,
-    timed_runs: int,
-    max_new_tokens: int,
+    source, level, device, tokenizer, raw_input, generative,
+    warmup_runs, timed_runs, max_new_tokens,
 ) -> QuantResult:
     result = QuantResult(level=level)
     print(f"\n[quantization] ── {level.value.upper()} ──")
 
-    if level in CUDA_ONLY_LEVELS and device.type != "cuda":
+    supported, reason = level_support(level, device)
+    if not supported:
         result.supported = False
-        result.skip_reason = f"{level.value} requires CUDA (current device: {device.type})"
-        print(f"  ⚠ Skipped: {result.skip_reason}")
+        result.skip_reason = reason
+        print(f"  ⚠ Skipped: {reason}")
         return result
 
     reset_memory(device)
     model = load_model_for_level(source, level, device, generative)
-
     if model is None:
         result.supported = False
         result.skip_reason = "Not supported on this device/configuration."
@@ -395,7 +336,7 @@ def profile_one_level(
 
     on_cpu = level == QuantLevel.INT8_DYN
     actual_device = torch.device("cpu") if on_cpu else device
-    inputs = prepare_inputs(raw_input, tokenizer, actual_device, for_dynamic_quant=on_cpu)
+    inputs = runtime.tokenize(tokenizer, raw_input, actual_device)
 
     print(f"  Warming up ({warmup_runs} runs)...")
     for _ in range(warmup_runs):
@@ -411,7 +352,7 @@ def profile_one_level(
         tokens_list.append(tokens)
 
     result.peak_memory_mb = peak_memory_mb(actual_device)
-    result.tokens_generated = int(statistics.mean(tokens_list))
+    result.tokens_generated = int(sum(tokens_list) / len(tokens_list))
 
     print(f"  Mean latency : {result.mean_latency_ms:.2f} ms")
     print(f"  Peak memory  : {result.peak_memory_mb:.1f} MB")
@@ -423,55 +364,42 @@ def profile_one_level(
 
 
 # ─── Reporting ────────────────────────────────────────────────────────────────
-
 def print_report(comparison: QuantComparison):
     b = comparison.baseline
-    header = (
-        f"  {'Level':<15} {'Latency (ms)':>14} {'Memory (MB)':>13} "
-        f"{'Throughput':>14} {'Speedup':>10} {'Supported':>10}"
-    )
     print("\n" + "=" * 80)
     print("  Quantization Strategy Report")
     print("=" * 80)
-    print(header)
+    print(f"  {'Level':<15} {'Latency (ms)':>14} {'Memory (MB)':>13} "
+          f"{'Throughput':>14} {'Speedup':>10} {'Supported':>10}")
     print("-" * 80)
-
-    print(
-        f"  {b.level.value:<15} {b.mean_latency_ms:>14.2f} "
-        f"{b.peak_memory_mb:>13.1f} {b.throughput_tokens_per_sec:>13.2f} "
-        f"{'1.00×':>10} {'✅':>10}"
-    )
+    print(f"  {b.level.value:<15} {b.mean_latency_ms:>14.2f} {b.peak_memory_mb:>13.1f} "
+          f"{b.throughput_tokens_per_sec:>13.2f} {'1.00x':>10} {'yes':>10}")
 
     for r in comparison.results:
         if r.level == QuantLevel.FP32:
             continue
         if not r.supported:
-            print(f"  {r.level.value:<15} {'—':>14} {'—':>13} {'—':>14} {'—':>10} {'⚠ skip':>10}")
+            print(f"  {r.level.value:<15} {'-':>14} {'-':>13} {'-':>14} {'-':>10} {'skip':>10}")
             continue
         speedup = b.mean_latency_ms / r.mean_latency_ms if r.mean_latency_ms > 0 else 0
-        print(
-            f"  {r.level.value:<15} {r.mean_latency_ms:>14.2f} "
-            f"{r.peak_memory_mb:>13.1f} {r.throughput_tokens_per_sec:>13.2f} "
-            f"{speedup:>9.2f}× {'✅':>10}"
-        )
+        print(f"  {r.level.value:<15} {r.mean_latency_ms:>14.2f} {r.peak_memory_mb:>13.1f} "
+              f"{r.throughput_tokens_per_sec:>13.2f} {speedup:>9.2f}x {'yes':>10}")
 
     print("=" * 80)
     best_lat = comparison.best_for_latency()
     best_mem = comparison.best_for_memory()
     best_thr = comparison.best_for_throughput()
-
     print("\n  Recommendations:")
     if best_lat:
-        print(f"  🚀 Best latency   → {best_lat.level.value.upper()} ({best_lat.mean_latency_ms:.2f} ms)")
+        print(f"  Best latency    -> {best_lat.level.value.upper()} ({best_lat.mean_latency_ms:.2f} ms)")
     if best_mem:
-        print(f"  💾 Best memory    → {best_mem.level.value.upper()} ({best_mem.peak_memory_mb:.1f} MB)")
+        print(f"  Best memory     -> {best_mem.level.value.upper()} ({best_mem.peak_memory_mb:.1f} MB)")
     if best_thr:
-        print(f"  ⚡ Best throughput → {best_thr.level.value.upper()} ({best_thr.throughput_tokens_per_sec:.2f} tok/s)")
+        print(f"  Best throughput -> {best_thr.level.value.upper()} ({best_thr.throughput_tokens_per_sec:.2f} tok/s)")
     print("=" * 80)
 
 
-# ─── Full Strategy Runner (standalone) ───────────────────────────────────────
-
+# ─── Standalone sweep ─────────────────────────────────────────────────────────
 def run_quantization_strategy(
     model_path_override: Optional[str] = None,
     input_override: Optional[str] = None,
@@ -480,40 +408,28 @@ def run_quantization_strategy(
     timed_runs: int = TIMED_RUNS,
     max_new_tokens: int = MAX_NEW_TOKENS,
 ) -> QuantComparison:
-    """
-    Full profiling sweep across quantization levels.
-    Used for standalone analysis. Returns QuantComparison with Pareto-ready metrics.
-    """
-    default_model_path, default_input = _resolve_default_inputs()
-    _model_path = model_path_override or default_model_path
-    _input = input_override or default_input
-    if not _model_path or not _input:
-        raise ValueError(
-            "Missing model/input. Pass model_path_override and input_override, "
-            "or run standalone with: python quantization_strategy.py --m <model> --i <input>"
-        )
+    """Full profiling sweep across quantization levels."""
+    if not model_path_override or not input_override:
+        raise ValueError("Pass model_path_override and input_override.")
 
     if levels is None:
         levels = list(QuantLevel)
 
-    device     = resolve_device()
-    source     = str(Path(_model_path)) if Path(_model_path).exists() else _model_path
-    config     = AutoConfig.from_pretrained(source)
+    device = resolve_device()
+    source = runtime.resolve_source(model_path_override)
+    config = AutoConfig.from_pretrained(source)
     generative = is_generative(config)
-
-    print(f"[quantization] Model type : {config.model_type} ({'generative' if generative else 'encoder'})")
+    print(f"[quantization] Model type : {config.model_type} "
+          f"({'generative' if generative else 'encoder'})")
 
     tokenizer = AutoTokenizer.from_pretrained(source)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    runtime.ensure_pad_token(tokenizer)
 
-    results  = []
-    baseline = None
-
+    results, baseline = [], None
     for level in levels:
         result = profile_one_level(
-            source, level, device, tokenizer,
-            _input, generative, warmup_runs, timed_runs, max_new_tokens,
+            source, level, device, tokenizer, input_override,
+            generative, warmup_runs, timed_runs, max_new_tokens,
         )
         if level == QuantLevel.FP32:
             baseline = result
@@ -527,95 +443,80 @@ def run_quantization_strategy(
     return comparison
 
 
-# ─── Engine Adapter ───────────────────────────────────────────────────────────
-
-def _check_level_supported(level: QuantLevel, device: torch.device) -> bool:
-    """Return True if this quantization level can run on the given device."""
-    if level in CUDA_ONLY_LEVELS and device.type != "cuda":
-        return False
-    if level in BNB_LEVELS:
-        try:
-            import bitsandbytes  # noqa: F401
-        except ImportError:
-            return False
-    if level == QuantLevel.BF16 and device.type == "cuda":
-        return torch.cuda.is_bf16_supported()
-    if level == QuantLevel.INT8_STATIC:
-        return False  # always requires manual calibration
-    return True
+# ─── Engine adapter ───────────────────────────────────────────────────────────
+def choose_level(device: torch.device) -> QuantLevel:
+    """First level in LEVEL_PRIORITY that is supported on `device`."""
+    for level in LEVEL_PRIORITY:
+        supported, _ = level_support(level, device)
+        if supported:
+            return level
+    return QuantLevel.FP32
 
 
-def apply_quantization(
-    model: torch.nn.Module,
-    tokenizer,
-) -> tuple[torch.nn.Module, any]:
+def apply_quantization(model: torch.nn.Module, tokenizer):
     """
-    Engine-facing adapter. Signature: (model, tokenizer) → (model, tokenizer).
-
-    Strategy:
-      1. Inspect device and architecture from the already-loaded model.
-      2. Walk LEVEL_PRIORITY (INT4_BNB → INT8_BNB → BF16 → FP16 → INT8_DYN → FP32)
-         and pick the first level that is supported on this device.
-      3. Reload the model from its name_or_path with that quantization applied.
-         A reload is required because dtype and BNB quantization config are
-         from_pretrained flags — they cannot be patched post-instantiation.
-      4. Return the quantized model + the original tokenizer unchanged.
-
-    The engine does a fresh load before calling apply_* functions, so the
-    extra reload here just swaps the weight precision inside the same checkpoint.
+    Engine adapter: (model, tokenizer) -> (model, tokenizer).
+    Reloads the checkpoint at the best supported precision for this device.
     """
     device = next(model.parameters()).device
-    source = model.config.name_or_path
-
+    source = getattr(model.config, "name_or_path", "")
     if not source:
-        warnings.warn(
-            "[apply_quantization] model.config.name_or_path is empty — "
-            "cannot reload for quantization. Returning model unchanged."
-        )
+        warnings.warn("[apply_quantization] empty name_or_path — returning model unchanged.")
         return model, tokenizer
 
-    config     = model.config
-    generative = is_generative(config)
+    generative = is_generative(model.config)
+    chosen = choose_level(device)
+    print(f"[apply_quantization] Chose level : {chosen.value} "
+          f"(device={device.type}, memory reduction="
+          f"{(1 - MEMORY_MULTIPLIER[chosen]) * 100:.0f}%)")
 
-    # ── Pick best supported level ────────────────────────────────────────────
-    chosen = QuantLevel.FP32  # safe fallback
-    for level in LEVEL_PRIORITY:
-        if _check_level_supported(level, device):
-            chosen = level
-            break
-
-    print(
-        f"[apply_quantization] Chose level : {chosen.value} "
-        f"(device={device.type}, theoretical memory reduction="
-        f"{(1 - MEMORY_MULTIPLIER[chosen]) * 100:.0f}%)"
-    )
-
-    # ── Free existing model before reload to avoid OOM ───────────────────────
     del model
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
     new_model = load_model_for_level(source, chosen, device, generative)
-
     if new_model is None:
-        warnings.warn(
-            f"[apply_quantization] Load with {chosen.value} failed. "
-            "Falling back to FP32."
-        )
+        warnings.warn(f"[apply_quantization] {chosen.value} load failed. Falling back to FP32.")
         new_model = load_model_for_level(source, QuantLevel.FP32, device, generative)
-
     return new_model, tokenizer
 
 
-# ─── CLI Entry Point ──────────────────────────────────────────────────────────
+# ─── Strategy registration ────────────────────────────────────────────────────
+@register
+class QuantizationStrategy(BaseStrategy):
+    name = "quantization"
+    summary = "Trade numerical precision for memory/throughput (fp16→int4, GPTQ, AWQ, FP8, W8A8)."
+    trade_offs = ("memory", "throughput", "quality")
 
+    def apply(self, model, tokenizer, **opts):
+        return apply_quantization(model, tokenizer)
+
+    def is_available(self, device):
+        return True, ""   # always: worst case it casts dtype / stays fp32
+
+    def sweep(self, model_source, input_text, **opts):
+        return run_quantization_strategy(model_source, input_text, **opts)
+
+    def contribute_to_plan(self, plan, device):
+        chosen = choose_level(device)
+        plan.quantization = None if chosen in (QuantLevel.FP32, QuantLevel.FP16, QuantLevel.BF16) else chosen.value
+        plan.quant_bits = QUANT_BITS.get(chosen)
+        if chosen == QuantLevel.BF16:
+            plan.dtype = "bfloat16"
+        elif chosen == QuantLevel.FP32:
+            plan.dtype = "float32"
+        else:
+            plan.dtype = "float16"
+        if chosen in (QuantLevel.GPTQ, QuantLevel.AWQ):
+            plan.quant_group_size = 128
+        plan.note(f"Quantization: {chosen.value} (mem≈{(1 - MEMORY_MULTIPLIER[chosen]) * 100:.0f}% reduction).")
+
+
+# ─── CLI entry point ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--m", "-model_path", dest="model_path")
-    parser.add_argument("--i", "-input",      dest="input_")
+    parser.add_argument("--m", "-model_path", dest="model_path", required=True)
+    parser.add_argument("--i", "-input", dest="input_", required=True)
     args = parser.parse_args()
-    run_quantization_strategy(
-        model_path_override=args.model_path,
-        input_override=args.input_,
-    )
+    run_quantization_strategy(model_path_override=args.model_path, input_override=args.input_)

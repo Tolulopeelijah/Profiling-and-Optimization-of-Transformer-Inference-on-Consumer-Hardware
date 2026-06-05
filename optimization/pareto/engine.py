@@ -291,6 +291,8 @@ def run_engine(
 
 
 if __name__ == "__main__":
+    print("=" * 40)
+
     fronts = run_engine(
         selected     = ["flash_attention", "kv_cache", "quantization"],
         model_source = "openai-community/gpt2",

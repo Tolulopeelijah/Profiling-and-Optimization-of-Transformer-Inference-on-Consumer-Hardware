@@ -295,7 +295,7 @@ if __name__ == "__main__":
 
     fronts = run_engine(
         selected     = ["flash_attention", "kv_cache", "quantization"],
-        model_source = "openai-community/gpt2",
+        model_source = "gpt2",
         input_text   = "write a poem on 'I miss you'",
     )
     print("=" * 40)

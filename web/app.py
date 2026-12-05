@@ -58,6 +58,61 @@ def api_history_file(filename: str):
     return jsonify(_read_json(safe))
 
 
+@app.get("/api/optimization/pareto")
+def api_optimization_pareto():
+    """Return persisted optimization points and their non-dominated front."""
+    records = []
+    for path in sorted(HISTORY_DIR.glob("optimization_*.json"), reverse=True):
+        payload = _read_json(path)
+        meta = (payload or {}).get("meta", {})
+        objectives = (payload or {}).get("objectives", {})
+        if meta.get("profile_type") != "optimization" or not objectives:
+            continue
+        records.append({
+            "id": path.name,
+            "run_id": meta.get("optimization_run_id"),
+            "combo": meta.get("strategy_combo", ["baseline"]),
+            "label": " + ".join(meta.get("strategy_combo", ["baseline"])),
+            "model": meta.get("model_path_arg"),
+            "input": meta.get("input_path_arg"),
+            "device": meta.get("device"),
+            "timestamp": meta.get("timestamp_utc"),
+            "objectives": objectives,
+        })
+
+    directions = {"throughput": "max", "p95_latency_ms": "min", "peak_memory_mb": "min", "overall_health": "max"}
+
+    def dominates(left, right):
+        strictly_better = False
+        for key, direction in directions.items():
+            lv, rv = left["objectives"].get(key), right["objectives"].get(key)
+            if lv is None or rv is None:
+                return False
+            if direction == "max":
+                if lv < rv:
+                    return False
+                strictly_better |= lv > rv
+            else:
+                if lv > rv:
+                    return False
+                strictly_better |= lv < rv
+        return strictly_better
+
+    frontier = [point for point in records if not any(
+      other is not point and dominates(other, point) for other in records
+    )]
+    frontier_ids = {point["id"] for point in frontier}
+    for point in records:
+      point["is_frontier"] = point["id"] in frontier_ids
+
+    return jsonify({
+      "objectives": directions,
+      "points": records,
+      "frontier": frontier,
+      "runs": sorted({point["run_id"] for point in records if point["run_id"]}),
+    })
+
+
 # ---------------------------------------------------------------------------
 # Dashboard (single HTML page — all JS/CSS inline)
 # ---------------------------------------------------------------------------
@@ -234,6 +289,19 @@ DASHBOARD_HTML = r"""<!doctype html>
     /* inline bar in ops table */
     .op-bar-track { height: 3px; background: var(--surface2); border-radius: 2px; overflow: hidden; margin-top: 3px; }
     .op-bar-fill { height: 100%; border-radius: 2px; background: #378ADD55; }
+
+    /* Pareto comparison */
+    .pareto-controls { display:flex; gap:10px; align-items:end; flex-wrap:wrap; margin-bottom:14px; }
+    .pareto-control { display:flex; flex-direction:column; gap:4px; min-width:150px; }
+    .pareto-control label { font-size:10px; color:var(--hint); text-transform:uppercase; letter-spacing:.06em; }
+    .pareto-chart-wrap { position:relative; height:360px; }
+    .pareto-note { font-size:12px; color:var(--muted); margin-bottom:14px; }
+    .pareto-table { width:100%; border-collapse:collapse; font-size:12px; }
+    .pareto-table th { text-align:left; color:var(--hint); font-size:10px; text-transform:uppercase; letter-spacing:.05em; padding:0 8px 8px 0; border-bottom:1px solid var(--border); }
+    .pareto-table td { padding:8px 8px 8px 0; border-bottom:1px solid var(--border); color:var(--muted); }
+    .pareto-table tr.frontier td { color:var(--text); font-weight:500; }
+    .frontier-mark { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--success); margin-right:6px; }
+    .all-points-mark { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--accent); margin-right:6px; }
   </style>
 </head>
 <body>
@@ -249,11 +317,32 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
     <div class="ctrl-row">
       <button onclick="loadLatest()">↻ Latest</button>
+      <button onclick="showProfileView()">Profile</button>
+      <button onclick="showParetoView()">Pareto</button>
       <select id="historySelect" onchange="loadHistory()"><option value="">History</option></select>
     </div>
   </div>
 
   <div class="statusbar" id="statusbar">Loading…</div>
+
+  <section id="paretoView" style="display:none;">
+    <div class="card" style="margin-bottom:var(--gap);">
+      <div class="card-title">Optimization comparison</div>
+      <p class="pareto-note">Each point is one profiled strategy combination. Green points are non-dominated under the selected objectives.</p>
+      <div class="pareto-controls">
+        <div class="pareto-control"><label for="paretoX">Horizontal objective</label><select id="paretoX" onchange="renderPareto()"><option value="p95_latency_ms">P95 latency</option><option value="throughput">Throughput</option><option value="peak_memory_mb">Memory</option><option value="overall_health">Health</option></select></div>
+        <div class="pareto-control"><label for="paretoY">Vertical objective</label><select id="paretoY" onchange="renderPareto()"><option value="throughput">Throughput</option><option value="p95_latency_ms">P95 latency</option><option value="peak_memory_mb">Memory</option><option value="overall_health">Health</option></select></div>
+        <div class="pareto-control"><label for="paretoRun">Profiling run</label><select id="paretoRun" onchange="renderPareto()"><option value="">All runs</option></select></div>
+      </div>
+      <div class="pareto-chart-wrap"><canvas id="paretoChart" role="img" aria-label="Pareto optimization comparison"></canvas></div>
+    </div>
+    <div class="card" style="margin-bottom:var(--gap);">
+      <div class="card-title">Strategy combinations</div>
+      <div style="overflow-x:auto;"><table class="pareto-table"><thead><tr><th>Front</th><th>Combination</th><th>Throughput</th><th>P95 ms</th><th>Memory MB</th><th>Health</th><th>Run</th></tr></thead><tbody id="paretoBody"></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="profileView">
 
   <!-- exec banner -->
   <div class="exec-banner">
@@ -351,6 +440,8 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div id="txContent"></div>
   </div>
 
+  </section>
+
   <!-- footer -->
   <div class="meta-footer">
     model: <span id="metaModel">—</span> &nbsp;|&nbsp;
@@ -363,8 +454,9 @@ DASHBOARD_HTML = r"""<!doctype html>
 </div>
 
 <script>
-let latChartInst=null, pieInst=null;
+let latChartInst=null, pieInst=null, paretoChartInst=null;
 let activeMode='latest', activeFile='';
+let paretoData={points:[],frontier:[],objectives:{}};
 
 const CAT_COLORS={
   attention:'#534AB7',matmul_gemm:'#378ADD',normalization:'#1D9E75',
@@ -545,6 +637,66 @@ function renderTransformer(tx){
   document.getElementById('txContent').innerHTML=
     chips.map(c=>`<span class="tx-chip${c.w?' warn':''}">${c.l}</span>`).join('')+
     (tx.signals&&tx.signals.length?`<div class="tx-signals">${tx.signals.map(s=>`<div class="tx-signal">→ ${s}</div>`).join('')}</div>`:'');
+}
+
+const PARETO_LABELS={throughput:'Throughput (samples/sec)',p95_latency_ms:'P95 latency (ms)',peak_memory_mb:'Memory (MB)',overall_health:'Overall health'};
+function showProfileView(){
+  document.getElementById('profileView').style.display='block';
+  document.getElementById('paretoView').style.display='none';
+  status('Profile view');
+}
+async function showParetoView(){
+  document.getElementById('profileView').style.display='none';
+  document.getElementById('paretoView').style.display='block';
+  try{
+    const r=await fetch('/api/optimization/pareto');
+    if(!r.ok)throw new Error('No optimization data');
+    paretoData=await r.json();
+    const runSel=document.getElementById('paretoRun');
+    runSel.innerHTML='<option value="">All runs</option>'+(paretoData.runs||[]).map(run=>`<option value="${run}">${run}</option>`).join('');
+    renderPareto();
+    status(`${paretoData.points.length} optimization points loaded`);
+  }catch(e){
+    document.getElementById('paretoBody').innerHTML='<tr><td colspan="7" class="no-data">No optimization records yet. Run the Pareto engine to populate this view.</td></tr>';
+    status('No optimization records found.');
+  }
+}
+function renderPareto(){
+  const xKey=document.getElementById('paretoX').value,yKey=document.getElementById('paretoY').value,run=document.getElementById('paretoRun').value;
+  const points=(paretoData.points||[]).filter(p=>!run||p.run_id===run);
+  const xDirection=paretoData.objectives[xKey],yDirection=paretoData.objectives[yKey];
+  const dominates2D=(left,right)=>{
+    let strictlyBetter=false;
+    for(const [key,direction] of [[xKey,xDirection],[yKey,yDirection]]){
+      const lv=left.objectives[key],rv=right.objectives[key];
+      if((direction==='max'&&lv<rv)||(direction==='min'&&lv>rv))return false;
+      strictlyBetter ||= lv!==rv;
+    }
+    return strictlyBetter;
+  };
+  const frontier=points.filter(point=>!points.some(other=>other!==point&&dominates2D(other,point)));
+  const frontierIds=new Set(frontier.map(point=>point.id));
+  if(paretoChartInst){paretoChartInst.destroy();paretoChartInst=null;}
+  if(!points.length){
+    document.getElementById('paretoBody').innerHTML='<tr><td colspan="7" class="no-data">No points match this filter.</td></tr>';
+    return;
+  }
+  const makePoint=p=>({x:p.objectives[xKey],y:p.objectives[yKey],label:p.label,point:p});
+  paretoChartInst=new Chart(document.getElementById('paretoChart'),{
+    type:'scatter',
+    data:{datasets:[
+      {label:'All combinations',data:points.map(makePoint),backgroundColor:'#378ADD99',borderColor:'#378ADD',pointRadius:5},
+      {label:'Pareto front',data:frontier.map(makePoint),backgroundColor:'#1D9E75',borderColor:'#1D9E75',pointRadius:7,pointStyle:'triangle'}
+    ]},
+    options:{responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:'var(--text)'}},tooltip:{callbacks:{label:c=>{const p=c.raw.point,o=p.objectives;return `${p.label}: ${PARETO_LABELS[xKey]} ${o[xKey].toFixed(2)}, ${PARETO_LABELS[yKey]} ${o[yKey].toFixed(2)}`;}}}},
+      scales:{x:{title:{display:true,text:`${PARETO_LABELS[xKey]} (${xDirection})`},grid:{color:'rgba(128,128,128,.12)'}},y:{title:{display:true,text:`${PARETO_LABELS[yKey]} (${yDirection})`},grid:{color:'rgba(128,128,128,.12)'}}}}
+  });
+  document.getElementById('paretoBody').innerHTML=points.sort((a,b)=>Number(frontierIds.has(b.id))-Number(frontierIds.has(a.id))).map(p=>{
+    const o=p.objectives;
+    const isFrontier=frontierIds.has(p.id);
+    return `<tr class="${isFrontier?'frontier':''}"><td>${isFrontier?'<span class="frontier-mark"></span>Frontier':'<span class="all-points-mark"></span>Other'}</td><td>${p.label}</td><td>${o.throughput.toFixed(2)}</td><td>${o.p95_latency_ms.toFixed(2)}</td><td>${o.peak_memory_mb.toFixed(2)}</td><td>${o.overall_health.toFixed(1)}</td><td>${p.run_id||'—'}</td></tr>`;
+  }).join('');
 }
 
 function render(p){

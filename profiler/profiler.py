@@ -682,7 +682,9 @@ def _executive_summary(scores: dict, bottlenecks: list[dict],
 # Build full payload
 # ---------------------------------------------------------------------------
 def build_payload(latencies: list[float], prof,
-                  model_path_arg: str, input_arg: str) -> dict:
+                  model_path_arg: str, input_arg: str,
+                  strategy_combo: list[str] | None = None,
+                  optimization_run_id: str | None = None) -> dict:
 
     operators  = parse_operators(prof)
     categories = _category_breakdown(operators)
@@ -703,6 +705,9 @@ def build_payload(latencies: list[float], prof,
             "device_name":     torch.cuda.get_device_name(0) if DEVICE == "cuda" else "CPU",
             "model_path_arg":  model_path_arg,
             "input_path_arg":  input_arg,
+            "profile_type":    "optimization" if strategy_combo is not None else "profile",
+            "strategy_combo":  strategy_combo if strategy_combo is not None else ["baseline"],
+            "optimization_run_id": optimization_run_id,
             "warmup_runs":     WARMUP_RUNS,
             "timed_runs":      TIMED_RUNS,
             "profiler_version": "intelligence-1.0",
@@ -713,6 +718,12 @@ def build_payload(latencies: list[float], prof,
         "throughput": {
             "samples_per_sec":       throughput,
             "ms_per_sample":         round(latency["mean_ms"], 4),
+        },
+        "objectives": {
+            "throughput": throughput,
+            "p95_latency_ms": latency["p95_ms"],
+            "peak_memory_mb": memory["peak_vram_mb"] if DEVICE == "cuda" else memory["total_cpu_alloc_mb"],
+            "overall_health": scores["overall"]["score"],
         },
         "gpu_efficiency":            gpu,
         "memory_health":             memory,
@@ -736,14 +747,18 @@ def build_payload(latencies: list[float], prof,
 # ---------------------------------------------------------------------------
 # JSON output
 # ---------------------------------------------------------------------------
-def write_profile_json(payload: dict):
+def write_profile_json(payload: dict, filename_prefix: str = "profile",
+                       update_latest: bool = True):
     PROFILE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
-    timestamp    = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    history_file = HISTORY_DIR / f"profile_{timestamp}.json"
+    timestamp    = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
+    history_file = HISTORY_DIR / f"{filename_prefix}_{timestamp}.json"
 
-    for path in (history_file, LATEST_PROFILE_JSON):
+    paths = [history_file]
+    if update_latest:
+        paths.append(LATEST_PROFILE_JSON)
+    for path in paths:
         with path.open("w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 

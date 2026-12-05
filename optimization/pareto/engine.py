@@ -24,7 +24,9 @@ from profiler.profiler import (
     WARMUP_RUNS, TIMED_RUNS,
     timed_inference, run_profiler, build_payload,
     DEVICE,
+    write_profile_json,
 )
+from datetime import datetime
 from strategies.flash_attention import apply_flash_attention  
 from strategies.kv_cache   import apply_kv_cache  
 from strategies.quantization   import apply_quantization  
@@ -141,6 +143,7 @@ def profile_combos(
         }
     """
     results = {}
+    optimization_run_id = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
 
     for combo in strategy_bucket:
         label = combo if combo else ("baseline",)
@@ -167,7 +170,15 @@ def profile_combos(
         prof = run_profiler(model, inputs)
 
         # --- Build payload & extract objectives ---
-        payload = build_payload(latencies, prof, model_source, input_text)
+        payload = build_payload(
+            latencies,
+            prof,
+            model_source,
+            input_text,
+            strategy_combo=list(combo),
+            optimization_run_id=optimization_run_id,
+        )
+        write_profile_json(payload, filename_prefix="optimization", update_latest=False)
         objectives = extract_objectives(payload)
 
         results[combo] = {

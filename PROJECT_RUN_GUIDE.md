@@ -17,8 +17,8 @@ This document explains how to run each part of the project, how to inspect profi
   - `metrics.py` - placeholder (currently empty).
 - `demo_models/cnn.py`
   - Defines `ImageClassifier` and writes a sample `model.pt`.
-- `cli/window_terminal.py`
-  - Reads CLI args: model path (`-model_path` / `--m`) and input (`-input` / `--i`).
+- `ricerca/`
+  - Python CLI entry point for standalone profiling and Pareto optimization runs.
 - `web/app.py`
   - Placeholder (currently empty).
 
@@ -31,6 +31,21 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install torch torchvision torchaudio transformers pillow
+```
+
+## 2.1) Using the Ricerca CLI
+
+Run a standalone profile:
+
+```bash
+python -m ricerca profile --model gpt2 --input "explain flash attention"
+```
+
+Profile strategy combinations and persist Pareto-ready records:
+
+```bash
+python -m ricerca optimize --model gpt2 --input "explain flash attention" \
+  --strategies flash_attention kv_cache quantization
 ```
 
 Optional dependencies for extended functionality:
